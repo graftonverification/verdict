@@ -39,7 +39,7 @@ run() {
 clear
 echo ""
 echo "  Verdict — evaluation infrastructure for AI agents"
-echo "  github.com/dannicolau7/verdict"
+echo "  github.com/graftonverification/verdict"
 echo ""
 pause 1.5
 
