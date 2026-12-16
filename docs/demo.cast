@@ -1,5 +1,5 @@
 {"version": 2, "width": 80, "height": 24, "timestamp": 1779482715, "env": {"SHELL": "/bin/zsh", "TERM": "xterm-256color"}}
-[0.032522, "o", "\u001b[H\u001b[2J\u001b[3J\r\n  Verdict — evaluation infrastructure for AI agents\r\n  github.com/dannicolau7/verdict\r\n\r\n"]
+[0.032522, "o", "\u001b[H\u001b[2J\u001b[3J\r\n  Verdict — evaluation infrastructure for AI agents\r\n  github.com/graftonverification/verdict\r\n\r\n"]
 [2.042433, "o", "\r\n\u001b[1;32m$\u001b[0m "]
 [2.042659, "o", "v"]
 [2.101397, "o", "e"]

@@ -5,9 +5,9 @@ description = "Evaluation infrastructure for AI agents."
 authors = ["Dan Nicolau <dan@dannicolau.com>"]
 license = "MIT"
 readme = "README.md"
-homepage = "https://github.com/dannicolau7/verdict"
-repository = "https://github.com/dannicolau7/verdict"
-documentation = "https://github.com/dannicolau7/verdict#readme"
+homepage = "https://github.com/graftonverification/verdict"
+repository = "https://github.com/graftonverification/verdict"
+documentation = "https://github.com/graftonverification/verdict#readme"
 keywords = ["ai", "evaluation", "agents", "llm", "crewai", "testing", "compliance", "red-teaming"]
 classifiers = [
     "Development Status :: 4 - Beta",
