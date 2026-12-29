@@ -5,7 +5,7 @@ so the adapter (and anything it imports or reads, e.g. prompts/) comes from that
 and the two sides never share a module cache:
 
     python -P -m verdict.ci.side_runner --target agent.py:Agent --suite /abs/core.jsonl \\
-        --runs 10 --out /tmp/side.json
+        --runs 10 --out /tmp/side.json [--only '["case-id", "other-id"]']
 
 Output JSON: {"adapter": str, "version": str, "runs": [[ExecutionResult, ...], ...]}
 with runs[r][i] the result of case i on run r. Judging happens in the parent process
@@ -28,6 +28,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--suite", required=True)
     parser.add_argument("--runs", type=int, required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--only", help="JSON list of case ids to run; default: every case")
     args = parser.parse_args(argv)
 
     # Import verdict before exposing the checkout on sys.path, so a checkout that
@@ -39,6 +40,9 @@ def main(argv: list[str] | None = None) -> int:
     sys.path.insert(0, os.getcwd())
 
     cases = load_suite(args.suite)
+    if args.only is not None:
+        wanted = set(json.loads(args.only))
+        cases = [c for c in cases if c.id in wanted]
     adapter = _load_adapter(args.target)
     batch = [case for _ in range(args.runs) for case in cases]
     results = asyncio.run(execute_test_suite(batch, adapter))

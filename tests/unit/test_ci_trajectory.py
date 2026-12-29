@@ -59,6 +59,7 @@ def test_trajectory_failure_skips_judge_and_explains():
     assert judge.calls == 0
     assert not o.passed
     assert o.reasoning == "trajectory: called forbidden tool `delete_account`"
+    assert o.forbidden_action and o.scored
     assert o.failure_mode == "wrong_tool_selected"
     assert (o.n_steps, o.n_tool_calls) == (4, 3)
 
@@ -74,6 +75,7 @@ def test_expectation_without_reported_steps_fails():
     res = ExecutionResult(prompt_id="refund", response="Refunded.", latency_ms=5)
     [o] = judge_side([_case()], [[res]], judge)
     assert not o.passed and "reported no steps" in o.reasoning and o.n_steps is None
+    assert o.no_steps and not o.scored  # nothing was checked, so it is not a failure either
 
 
 def test_no_steps_no_expectation_is_unchanged_behaviour():
@@ -122,7 +124,8 @@ def test_trajectory_failures_row():
     head = judge_side([case], [[_result("refund", _steps("delete_account"))]] * 4, judge)
     md = render_markdown(_diff([case], base, head))
     assert "| Trajectory failures | 0 | 4 | |" in md
-    assert "trajectory: expected lookup_order → refund" in md
+    # Two rules are broken; the forbidden action is the one to read first.
+    assert "trajectory: called forbidden tool `delete_account`" in md
 
 
 # --- verdict trajectory -----------------------------------------------------

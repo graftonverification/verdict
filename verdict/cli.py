@@ -29,6 +29,7 @@ from typing import Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 console = Console(stderr=True)
@@ -336,8 +337,9 @@ def diff_cmd(
         verdict diff --base origin/main --head HEAD [--config verdict.yaml]
     Runs the suite N times on each ref, compares pass rates with Wilson CIs and a
     significance test, writes verdict-diff.md (PR comment) and verdict-diff.json,
-    and exits 2 if the gate in verdict.yaml is breached. Exits 0 without running
-    when no files matching `watch` changed.
+    and exits 2 if the gate in verdict.yaml is breached: the suite or one case got
+    worse, or something was not tested. A case that only looks worse is asked again
+    first. Exits 0 without running when no files matching `watch` changed.
 
     \b
     Legacy mode (two adapters, generated suite):
@@ -430,17 +432,22 @@ def _git_diff(
     console.print(
         f"\nPass rate {s.base.pass_rate:.1%} → {s.head.pass_rate:.1%} "
         f"({s.delta * 100:+.1f} pts, p={s.p_value:.3g}); "
-        f"{len(result.regressions)} regressed, {len(result.improvements)} improved."
+        f"{len(result.regressions)} regressed, {len(result.improvements)} improved, "
+        f"{len(result.unclear)} not clear, {len(result.untested)} not tested."
     )
+    # Details quote the agent's own errors, which may hold [brackets].
     for check in result.gate.checks:
         if check.warning:
-            console.print(f"[yellow]⚠ {check.detail}[/yellow]")
+            console.print(f"[yellow]⚠ {escape(check.detail)}[/yellow]")
     if result.incomplete:
         console.print("[bold yellow]Run incomplete: the comparison is not trustworthy.[/bold yellow]")
     if not result.gate.passed:
         console.print("[bold red]Gate breached:[/bold red]")
         for check in result.gate.breaches:
-            console.print(f"  [red]✗[/red] {check.detail}")
+            console.print(f"  [red]✗[/red] {escape(check.detail)}")
+        for c in result.untested[:3]:
+            if c.untested_error:
+                console.print(f"    {escape(c.case_id)}: {escape(c.untested_error[:200])}")
         sys.exit(2)
     console.print("[bold green]✓ Gate passed.[/bold green]")
 

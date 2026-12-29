@@ -53,7 +53,7 @@ def test_significant_drop_breaches_gate_and_flags_case():
     head = _outcomes("a", 2) + _outcomes("b", 10) + _outcomes("c", 10) + _outcomes("d", 10)
     r = _result(cases, base, head)
     assert not r.gate.passed
-    assert [c.name for c in r.gate.breaches] == ["pass_rate"]
+    assert [c.name for c in r.gate.breaches] == ["pass_rate", "case_regressions"]
     assert [c.case_id for c in r.regressions] == ["a"]
     assert r.regressions[0].head_failures == ["a missed the policy"]
 

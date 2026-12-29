@@ -4,6 +4,7 @@ All functions are stdlib-only and deterministic (bootstrap takes a seed).
 
     wilson_interval(k, n)            95% (default) Wilson score interval for k/n.
     fisher_exact(a, b, c, d)         Two-sided Fisher's exact p-value for a 2x2 table.
+    family_p_values(tables)          The same for many tables at once, adjusted for their number.
     bootstrap_diff(base, head, ...)  Bootstrap p-value and CI for head_rate - base_rate.
 """
 
@@ -11,6 +12,11 @@ from __future__ import annotations
 
 import math
 import random
+from bisect import bisect_right
+from collections import Counter
+from collections.abc import Sequence
+from functools import lru_cache
+from itertools import groupby
 from statistics import NormalDist
 
 
@@ -59,6 +65,45 @@ def fisher_exact(a: int, b: int, c: int, d: int) -> float:
     total = math.comb(n, c1)
     extreme = sum(w for w in weights.values() if w <= observed)
     return min(1.0, extreme / total)
+
+
+@lru_cache(maxsize=4096)
+def _attainable(r1: int, r2: int, c1: int) -> tuple[float, ...]:
+    """Every p-value fisher_exact can give for tables with these margins, ascending."""
+    lo, hi = max(0, c1 - r2), min(r1, c1)
+    weights = sorted(math.comb(r1, x) * math.comb(r2, c1 - x) for x in range(lo, hi + 1))
+    total = math.comb(r1 + r2, c1)
+    out: list[float] = []
+    running = 0
+    for _, same in groupby(weights):
+        running += sum(same)
+        out.append(min(1.0, running / total))
+    return tuple(out)
+
+
+def family_p_values(tables: Sequence[tuple[int, int, int, int]]) -> list[float]:
+    """Fisher's exact p-values, adjusted for testing many tables at once.
+
+    Entry i answers: if nothing had changed in any table, how often would at least one
+    of them look as extreme as table i? For independent tables with fixed margins that
+    is ``1 - prod_j(1 - P(p_j <= p_i))``, computed exactly (single-step min-P).
+
+    Bonferroni would multiply by the number of tables. Here only the tables that *can*
+    look that extreme count: a case that passed every run on both sides cannot raise a
+    false alarm, so it does not make a real fall in another case harder to see.
+    """
+    margins = Counter((a + b, c + d, a + c) for a, b, c, d in tables)
+    out: list[float] = []
+    for table in tables:
+        p = fisher_exact(*table)
+        quiet = 1.0  # chance that no table of the family looks this extreme
+        for key, count in margins.items():
+            reachable = _attainable(*key)
+            i = bisect_right(reachable, p * (1.0 + 1e-9))
+            if i:
+                quiet *= (1.0 - reachable[i - 1]) ** count
+        out.append(1.0 - quiet)
+    return out
 
 
 def bootstrap_diff(

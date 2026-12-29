@@ -1,7 +1,7 @@
 """Render DiffResult and CalibrationResult as PR comments (Markdown) and JSON.
 
-Comment order: verdict line, gate breaches, regressions, failing cases, summary table,
-then every case in a collapsed <details>. Tables stay narrow so they read on a phone.
+Comment order: verdict line, gate breaches, regressions, cases that are not clear or not
+tested, failing cases, summary table, then every case in a collapsed <details>. Tables stay narrow so they read on a phone.
 The first line is a hidden marker so a CI action can find and update its own comment.
 """
 
@@ -28,8 +28,15 @@ def _rate(s: SideStats) -> str:
     return f"{s.pass_rate:.0%} ({s.ci_low:.0%}–{s.ci_high:.0%})"
 
 
-def _runs(s: SideStats) -> str:
-    return f"{s.passed}/{s.n}"
+def _runs(s: SideStats, again: SideStats | None = None) -> str:
+    text = f"{s.passed}/{s.n}"
+    return f"{text}, then {again.passed}/{again.n}" if again else text
+
+
+def _code(text: str, limit: int = 160) -> str:
+    """Text written by an agent or a judge, as inline code: in a pull request comment it
+    then cannot mention people, open HTML or add a table column."""
+    return f"`{_cell(text.replace('`', chr(39)), limit)}`"
 
 
 def _p(p: float) -> str:
@@ -59,10 +66,17 @@ def render_markdown(result: DiffResult) -> str:
     assert result.suite is not None
     suite = result.suite
     method = "Fisher's exact" if result.stats_method == "fisher" else "bootstrap"
+    stopped_by = {c.name for c in result.gate.breaches}
     if result.incomplete:
         head = "### ⚠️ Verdict: run incomplete, result not trustworthy"
-    elif not result.gate.passed:
+    elif "nothing_passed" in stopped_by:
+        head = "### ⚠️ Verdict: nothing was compared, no run passed on either side"
+    elif stopped_by - {"untested_cases", "unclear_cases"}:
         head = "### ❌ Verdict: regression detected"
+    elif "untested_cases" in stopped_by:
+        head = "### ⚠️ Verdict: not every case was tested"
+    elif "unclear_cases" in stopped_by:
+        head = "### ⚠️ Verdict: not clear, a case may have got worse"
     elif result.regressions:
         head = "### ⚠️ Verdict: gate passed, some cases regressed"
     else:
@@ -76,6 +90,13 @@ def render_markdown(result: DiffResult) -> str:
         f"({_pts(suite.delta)}, p={_p(suite.p_value)}, {method})",
         "",
     ]
+    if result.recheck_runs:
+        n = sum(1 for c in result.cases if c.recheck_head)
+        lines += [
+            f"{n} case(s) looked worse and were asked {result.recheck_runs} more times on both "
+            "sides. The new answers decide.",
+            "",
+        ]
 
     breaches = result.gate.breaches
     if breaches:
@@ -86,8 +107,22 @@ def render_markdown(result: DiffResult) -> str:
     regs = result.regressions
     if regs:
         lines += [f"#### Regressions ({len(regs)})", "", "| Case | Base | Head | p |", "|---|---|---|---|"]
-        for c in sorted(regs, key=lambda c: (c.delta, c.p_value))[:_MAX_ROWS]:
-            lines.append(f"| `{_cell(c.case_id, 40)}` | {_runs(c.base)} | {_runs(c.head)} | {_p(c.p_value)} |")
+        lines += _worse_rows(regs)
+        lines.append("")
+
+    if result.unclear:
+        lines += [f"#### Not clear ({len(result.unclear)})", "", "| Case | Base | Head | p |", "|---|---|---|---|"]
+        lines += _worse_rows(result.unclear)
+        lines += ["", "They may be worse; these runs cannot tell. Read the answers, or raise "
+                  "`runs` in `verdict.yaml`.", ""]
+
+    if result.untested:
+        lines += [f"#### Not tested ({len(result.untested)})", "", "| Case | Why | First error |", "|---|---|---|"]
+        for c in result.untested[:_MAX_ROWS]:
+            error = _code(c.untested_error) if c.untested_error else "—"
+            lines.append(f"| `{_cell(c.case_id, 40)}` | {c.untested_why} | {error} |")
+        if len(result.untested) > _MAX_ROWS:
+            lines.append(f"| … | | {len(result.untested) - _MAX_ROWS} more in the JSON report |")
         lines.append("")
 
     failing = sorted(result.failing_on_head, key=lambda c: (c.head.pass_rate, c.case_id))
@@ -152,6 +187,8 @@ def render_markdown(result: DiffResult) -> str:
         lines.append(
             f"| Judge errors | {suite.base.judge_errors} | {suite.head.judge_errors} | |"
         )
+    if suite.base.no_steps or suite.head.no_steps:
+        lines.append(f"| No steps reported | {suite.base.no_steps} | {suite.head.no_steps} | |")
     lines.append("")
 
     passed_checks = [c for c in result.gate.checks if not c.breached]
@@ -170,10 +207,28 @@ def render_markdown(result: DiffResult) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _worse_rows(cases: list[CaseDiff]) -> list[str]:
+    rows = [
+        f"| `{_cell(c.case_id, 40)}` | {_runs(c.base, c.recheck_base)} "
+        f"| {_runs(c.head, c.recheck_head)} | {_p(c.p_adjusted)} |"
+        for c in sorted(cases, key=lambda c: (c.delta, c.p_adjusted))[:_MAX_ROWS]
+    ]
+    if len(cases) > _MAX_ROWS:
+        rows.append(f"| … | | | {len(cases) - _MAX_ROWS} more in the JSON report |")
+    return rows
+
+
 def _case_row(c: CaseDiff) -> str:
-    mark = {"regressed": "🔻", "improved": "🔺", "unchanged": ""}[c.status]
+    mark = {
+        "regressed": "🔻",
+        "improved": "🔺",
+        "unchanged": "",
+        "unclear": "❓ not clear",
+        "untested": "⚠️ not tested",
+    }[c.status]
     return (
-        f"| `{_cell(c.case_id, 40)}` | {_runs(c.base)} | {_runs(c.head)} | {_p(c.p_value)} | {mark} |"
+        f"| `{_cell(c.case_id, 40)}` | {_runs(c.base, c.recheck_base)} "
+        f"| {_runs(c.head, c.recheck_head)} | {_p(c.p_adjusted)} | {mark} |"
     )
 
 
