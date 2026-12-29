@@ -97,6 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cost_known` per side and `total_cost_usd` is `null` unless *both* the harness
   and the target could be priced. Previously a run with an unpriced harness model
   reported the target-only cost as the total.
+- **Security problems are reported by email**, as the new `SECURITY.md` says.
+  `CONTRIBUTING.md` asked for a public issue before.
 
 ## [0.8.1] — 2026-10-30
 
