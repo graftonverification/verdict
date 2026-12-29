@@ -197,9 +197,11 @@ def render_migration_markdown(report: MigrationReport) -> str:
         "The rule that produced this: a confirmed regression on a case at severity "
         f"**{v.thresholds.block_on_severity}** or above blocks the move, as does a "
         f"pass-rate drop of **{v.thresholds.max_pass_rate_drop:.0%}** or more that is "
-        f"significant at **p < {v.thresholds.significance:g}**. Anything else worth "
+        f"significant at **p < {v.thresholds.significance:g}**, or a run in which most "
+        "cases were not tested or none passed. Anything else worth "
         "naming — a lesser regression, a large drop this suite cannot prove, a case that "
-        "became flaky, too few cases, failed runs — makes it *move with caveats*. "
+        "became flaky or was not tested, too few cases, failed runs — makes it *move with "
+        "caveats*. "
         "Nothing to name makes it *safe to move*. Cost is not part of this rule.",
         "",
     ]
@@ -235,11 +237,8 @@ def render_migration_markdown(report: MigrationReport) -> str:
         lines.append(
             f"| Latency / call | {f.mean_latency_ms:.0f} ms | {t.mean_latency_ms:.0f} ms | |"
         )
-    if f.errors or t.errors or f.judge_errors or t.judge_errors:
-        lines.append(
-            f"| Failed or unjudged runs | {f.errors + f.judge_errors} "
-            f"| {t.errors + t.judge_errors} | |"
-        )
+    if f.broken or t.broken:
+        lines.append(f"| Failed or unjudged runs | {f.broken} | {t.broken} | |")
     lines.append("")
     ci = ""
     if report.delta_ci_low is not None and report.delta_ci_high is not None:
@@ -257,9 +256,15 @@ def render_migration_markdown(report: MigrationReport) -> str:
         f"At {v.thresholds.power:.0%} power, {mdd}.",
         "",
         f"Case by case: {len(report.regressions)} regressed, {len(report.improvements)} "
-        f"improved, {len(report.flaky)} flaky, {report.unchanged} unchanged.",
+        f"improved, {len(report.flaky)} flaky, {report.unchanged} unchanged"
+        + (f", {len(report.untested)} not tested:" if report.untested else "."),
         "",
     ]
+    for c in report.untested[:_MAX_ROWS]:
+        error = f": `{_cell(c.why[0].replace('`', chr(39)), 160)}`" if c.why else ""
+        lines.append(f"- `{_cell(c.case_id, 36)}` ({c.severity}){error}")
+    if report.untested:
+        lines.append("")
 
     # ---------------------------------------------------------------- #
     # Worst first: critical, then high, then the rest, then by id.
@@ -368,6 +373,7 @@ def render_migration_json(report: MigrationReport) -> str:
     data["summary"] = {
         "decision": report.verdict.decision,
         "regressions": [c.case_id for c in report.regressions],
+        "untested": [c.case_id for c in report.untested],
         "improvements": [c.case_id for c in report.improvements],
         "flaky": [c.case_id for c in report.flaky],
         "unchanged": report.unchanged,

@@ -632,7 +632,8 @@ def migrate_cmd(
     console.print(table)
     console.print(
         f"  Cases: {len(report.regressions)} regressed, {len(report.improvements)} improved, "
-        f"{len(report.flaky)} flaky, {report.unchanged} unchanged"
+        f"{len(report.flaky)} flaky, {report.unchanged} unchanged, "
+        f"{len(report.untested)} not tested"
     )
     console.print(f"  [green]✓[/green] Report:  {md_path}")
     console.print(f"  [green]✓[/green] JSON:    {json_path}")
@@ -846,14 +847,21 @@ def skills_cmd(
         table.add_row(
             c.skill,
             "–" if c.base_rate is None else f"{c.base_rate:.0%}",
-            f"{c.head_rate:.0%}",
+            "–" if c.untested and not c.head_rate else f"{c.head_rate:.0%}",
             c.status,
         )
     console.print(table)
     for change in result.fingerprint_changes:
         console.print(f"[yellow]changed:[/yellow] {change}")
 
+    if result.untested:
+        console.print(f"[yellow]not tested:[/yellow] {escape(', '.join(result.untested))}")
+    elif result.nothing_passed:
+        console.print("[yellow]no run passed:[/yellow] nothing could get worse from here")
     if update_baseline or base is None:
+        if not result.passed:
+            console.print("[bold red]✗ Baseline not written[/bold red]")
+            sys.exit(2)
         Path(baseline).write_text(report.model_dump_json(indent=2), encoding="utf-8")
         console.print(f"[green]✓[/green] Baseline written: {baseline}")
         return

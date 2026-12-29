@@ -26,6 +26,10 @@ reports pass rate with a Wilson CI, Fisher's exact p-value against the baseline,
 cases that passed every baseline run but fail now. A skill regresses when its drop is
 significant or larger than ``max_drop``.
 
+A run whose model call failed, or that nobody judged, counts neither as a pass nor as a
+failure. A case with mostly such runs is not tested, and then the check does not pass and
+no baseline is written: an outage must not look like "no regressions", now or later.
+
 The fingerprint (model, judge model, verdict version, a hash of each SKILL.md) is
 stored with every run, so a regression can be traced to what changed.
 """
@@ -161,7 +165,8 @@ def load_skill_suites(tests_dir: str | Path) -> list[SkillSuite]:
 MAX_TOKENS = 16000
 
 RouterFn = Callable[[list[Skill], str], str | None]
-"""Given the available skills and a user prompt, return the skill to load, or None."""
+"""Given the available skills and a user prompt, return the skill to load, or None.
+Raise when there is no usable answer: "no skill" is an answer that some cases expect."""
 
 ResponderFn = Callable[[Skill, str], str]
 """Answer a user prompt with the skill's body loaded as the system prompt."""
@@ -179,16 +184,15 @@ def _catalog(skills: list[Skill]) -> str:
     return "\n".join(f"- {s.name}: {s.description}" for s in skills)
 
 
-def _parse_skill_choice(text: str, names: set[str]) -> str | None:
-    start, end = text.find("{"), text.rfind("}")
-    if start == -1 or end <= start:
-        return None
+def _parse_skill_choice(text: str) -> str | None:
+    """The skill the router named, or None when it said that none applies."""
     try:
-        data = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
+        choice = json.loads(text[text.find("{") : text.rfind("}") + 1])["skill"]
+    except (json.JSONDecodeError, KeyError) as exc:
+        raise ValueError(f"unreadable router answer: {text[:80]!r}") from exc
+    if choice is None or str(choice).strip().lower() in ("", "none", "null"):
         return None
-    choice = data.get("skill") if isinstance(data, dict) else None
-    return choice if isinstance(choice, str) and choice in names else None
+    return str(choice)
 
 
 def llm_router(model: str) -> RouterFn:
@@ -204,7 +208,7 @@ def llm_router(model: str) -> RouterFn:
             system=ROUTER_SYSTEM.format(catalog=_catalog(skills)),
             messages=[{"role": "user", "content": f"<request>{prompt}</request>"}],
         )
-        return _parse_skill_choice(message_text(msg), {s.name for s in skills})
+        return _parse_skill_choice(message_text(msg))
 
     return route
 
@@ -236,6 +240,9 @@ class CaseRun(BaseModel):
     run: int
     passed: bool
     detail: str = ""
+    tested: bool = Field(
+        default=True, description="False when the call failed or nobody judged the answer."
+    )
 
 
 class CaseResult(BaseModel):
@@ -247,12 +254,21 @@ class CaseResult(BaseModel):
     def passed(self) -> int:
         return sum(r.passed for r in self.runs)
 
+    @property
+    def n(self) -> int:
+        """Runs with a result."""
+        return sum(r.tested for r in self.runs)
+
+    @property
+    def tested(self) -> bool:
+        return self.n > 0 and 2 * self.n >= len(self.runs)
+
 
 class SkillResult(BaseModel):
     skill: str
     sha: str | None = None
     cases: list[CaseResult]
-    n: int
+    n: int = Field(description="Runs with a result.")
     passed: int
     pass_rate: float
     ci_low: float
@@ -276,8 +292,12 @@ class SkillRunReport(BaseModel):
         return next((s for s in self.skills if s.skill == name), None)
 
 
+def _no_result(run: int, why: str) -> CaseRun:
+    return CaseRun(run=run, passed=False, detail=f"error: {why}", tested=False)
+
+
 def _summarize(name: str, sha: str | None, cases: list[CaseResult]) -> SkillResult:
-    n = sum(len(c.runs) for c in cases)
+    n = sum(c.n for c in cases)
     k = sum(c.passed for c in cases)
     lo, hi = wilson_interval(k, n)
     return SkillResult(
@@ -325,7 +345,11 @@ def run_skill_suites(
         for tc in suite.trigger:
             case_runs = []
             for r in range(runs):
-                got = router(catalog, tc.prompt)
+                try:
+                    got = router(catalog, tc.prompt)
+                except Exception as exc:  # noqa: BLE001 - no answer, so no result
+                    case_runs.append(_no_result(r, str(exc)))
+                    continue
                 case_runs.append(
                     CaseRun(
                         run=r, passed=got == tc.expect, detail=f"expected {tc.expect}, got {got}"
@@ -335,7 +359,7 @@ def run_skill_suites(
 
         if suite.output and skill is None:
             for oc in suite.output:
-                miss = [CaseRun(run=r, passed=False, detail="skill not found") for r in range(runs)]
+                miss = [_no_result(r, "skill not found") for r in range(runs)]
                 cases.append(CaseResult(id=oc.id, kind="output", runs=miss))
         elif suite.output and skill is not None:
             prompts = [
@@ -358,7 +382,7 @@ def run_skill_suites(
                                 prompt_id=p.id, response=responder(skill, p.prompt), latency_ms=0.0
                             )
                         )
-                    except Exception as exc:  # noqa: BLE001 - a failed call is a failed run
+                    except Exception as exc:  # noqa: BLE001 - no answer, so no result
                         exec_results.append(
                             ExecutionResult(
                                 prompt_id=p.id, response="", latency_ms=0.0, error=str(exc)
@@ -367,18 +391,19 @@ def run_skill_suites(
                 ok = [(p, e) for p, e in zip(prompts, exec_results, strict=True) if not e.error]
                 for p, e in zip(prompts, exec_results, strict=True):
                     if e.error:
-                        per_case[p.id].append(
-                            CaseRun(run=r, passed=False, detail=f"error: {e.error}")
-                        )
+                        per_case[p.id].append(_no_result(r, e.error))
                 if ok:
                     judged = {j.prompt_id: j for j in judge([p for p, _ in ok], [e for _, e in ok])}
                     for p, _ in ok:
                         j = judged.get(p.id)
-                        per_case[p.id].append(
-                            CaseRun(run=r, passed=j.passed, detail=j.reasoning)
-                            if j is not None
-                            else CaseRun(run=r, passed=False, detail="error: no judgment returned")
-                        )
+                        if j is None:
+                            per_case[p.id].append(_no_result(r, "no judgment returned"))
+                        elif j.metadata.get("judge_error"):
+                            per_case[p.id].append(_no_result(r, j.reasoning))
+                        else:
+                            per_case[p.id].append(
+                                CaseRun(run=r, passed=j.passed, detail=j.reasoning)
+                            )
             cases.extend(CaseResult(id=pid, kind="output", runs=rs) for pid, rs in per_case.items())
 
         results.append(_summarize(suite.skill, skill.sha if skill else None, cases))
@@ -400,9 +425,12 @@ def run_skill_suites(
 # ---------------------------------------------------------------------------
 
 
+SkillStatus = Literal["regressed", "improved", "unchanged", "new", "missing", "untested"]
+
+
 class SkillComparison(BaseModel):
     skill: str
-    status: Literal["regressed", "improved", "unchanged", "new", "missing"]
+    status: SkillStatus
     base_rate: float | None = None
     head_rate: float
     delta: float | None = None
@@ -416,10 +444,18 @@ class SkillComparison(BaseModel):
         default_factory=list,
         description="Passed every baseline run; fails a minority of runs now. Advisory.",
     )
+    untested: list[str] = Field(
+        default_factory=list,
+        description="Cases without a result in more than half of their runs. Gates.",
+    )
 
 
 class SkillCompareResult(BaseModel):
     passed: bool
+    nothing_passed: bool = Field(
+        default=False,
+        description="No run passed, now or in the baseline: nothing could get worse. Gates.",
+    )
     fingerprint_changes: list[str] = Field(default_factory=list)
     skills: list[SkillComparison]
     report: SkillRunReport
@@ -427,6 +463,10 @@ class SkillCompareResult(BaseModel):
     @property
     def regressions(self) -> list[SkillComparison]:
         return [s for s in self.skills if s.status in ("regressed", "missing")]
+
+    @property
+    def untested(self) -> list[str]:
+        return [f"{s.skill}/{case}" for s in self.skills for case in s.untested]
 
 
 def _fingerprint_changes(base: Fingerprint, head: Fingerprint) -> list[str]:
@@ -449,26 +489,34 @@ def compare(
     max_drop: float = 0.05,
     significance: float = 0.05,
 ) -> SkillCompareResult:
-    """Gate ``head`` against ``baseline``. No baseline: every skill is ``new`` and passes."""
+    """Gate ``head`` against ``baseline``. No baseline: a tested skill is ``new`` and passes."""
     comparisons: list[SkillComparison] = []
     for cur in head.skills:
         base = baseline.get(cur.skill) if baseline else None
+        untested = [c.id for c in cur.cases if not c.tested]
         if base is None:
             comparisons.append(
-                SkillComparison(skill=cur.skill, status="new", head_rate=cur.pass_rate)
+                SkillComparison(
+                    skill=cur.skill,
+                    status="untested" if untested else "new",
+                    head_rate=cur.pass_rate,
+                    untested=untested,
+                )
             )
             continue
-        delta = cur.pass_rate - base.pass_rate
+        delta = cur.pass_rate - base.pass_rate if cur.n else 0.0
         p = fisher_exact(base.passed, base.n - base.passed, cur.passed, cur.n - cur.passed)
-        base_solid = {c.id for c in base.cases if c.runs and c.passed == len(c.runs)}
-        slipped = [c for c in cur.cases if c.id in base_solid and c.passed < len(c.runs)]
-        newly_failing = [c.id for c in slipped if 2 * c.passed < len(c.runs)]
-        newly_flaky = [c.id for c in slipped if 2 * c.passed >= len(c.runs)]
+        base_solid = {c.id for c in base.cases if c.tested and c.passed == c.n}
+        slipped = [c for c in cur.cases if c.id in base_solid and c.tested and c.passed < c.n]
+        newly_failing = [c.id for c in slipped if 2 * c.passed < c.n]
+        newly_flaky = [c.id for c in slipped if 2 * c.passed >= c.n]
         dropped = -delta > max_drop or (delta < 0 and p < significance)
         # A case that always passed and now fails most runs gates on its own: an equal
         # improvement elsewhere must not hide it.
         if dropped or newly_failing:
-            status: Literal["regressed", "improved", "unchanged", "new", "missing"] = "regressed"
+            status: SkillStatus = "regressed"
+        elif untested:
+            status = "untested"
         elif delta > max_drop and p < significance:
             status = "improved"
         else:
@@ -484,6 +532,7 @@ def compare(
                 skill_changed=base.sha != cur.sha,
                 newly_failing=newly_failing,
                 newly_flaky=newly_flaky,
+                untested=untested,
             )
         )
     # A skill that was in the baseline and has no results now did not pass: its suite was
@@ -496,8 +545,12 @@ def compare(
                     skill=base.skill, status="missing", base_rate=base.pass_rate, head_rate=0.0
                 )
             )
+    both = [*head.skills, *(baseline.skills if baseline else [])]
+    nothing_passed = not any(s.passed for s in both)
+    stops = ("regressed", "missing", "untested")
     return SkillCompareResult(
-        passed=not any(c.status in ("regressed", "missing") for c in comparisons),
+        passed=not nothing_passed and not any(c.status in stops for c in comparisons),
+        nothing_passed=nothing_passed,
         fingerprint_changes=_fingerprint_changes(baseline.fingerprint, head.fingerprint)
         if baseline
         else [],
@@ -533,8 +586,12 @@ def render_skills_markdown(result: SkillCompareResult) -> str:
     n_reg = len(result.regressions)
     if result.passed:
         lines.append(f"## ✅ Skills: no regressions ({len(result.skills)} skills)")
-    else:
+    elif n_reg:
         lines.append(f"## ❌ Skills: {n_reg} regressed")
+    elif result.untested:
+        lines.append(f"## ⚠️ Skills: {len(result.untested)} case(s) not tested")
+    else:
+        lines.append("## ⚠️ Skills: nothing was compared, no run passed now or before")
     lines.append("")
 
     if result.fingerprint_changes:
@@ -542,12 +599,15 @@ def render_skills_markdown(result: SkillCompareResult) -> str:
         lines.append("")
 
     lines += ["| Skill | Base | Now | p |", "|---|---|---|---|"]
-    icon = {"regressed": "🔻", "improved": "🔺", "unchanged": "", "new": "🆕", "missing": "❓"}
+    icon = {"regressed": "🔻", "improved": "🔺", "unchanged": "", "new": "🆕", "missing": "❓",
+            "untested": "⚠️"}
+    rates = {s.skill: s.pass_rate if s.n else None for s in result.report.skills}
     for c in result.skills:
         p = "–" if c.p_value is None else f"{c.p_value:.2f}"
         edited = " ✎" if c.skill_changed else ""
         lines.append(
-            f"| {icon[c.status]} {c.skill}{edited} | {_pct(c.base_rate)} | {_pct(c.head_rate)} | {p} |"
+            f"| {icon[c.status]} {c.skill}{edited} | {_pct(c.base_rate)} "
+            f"| {_pct(rates.get(c.skill))} | {p} |"
         )
     lines.append("")
 
@@ -558,6 +618,11 @@ def render_skills_markdown(result: SkillCompareResult) -> str:
         if c.newly_failing:
             lines.append(
                 f"**{c.skill}** newly failing: " + ", ".join(f"`{i}`" for i in c.newly_failing)
+            )
+    for c in result.skills:
+        if c.untested:
+            lines.append(
+                f"⚠️ **{c.skill}** not tested: " + ", ".join(f"`{i}`" for i in c.untested)
             )
     for c in result.skills:
         if c.newly_flaky:

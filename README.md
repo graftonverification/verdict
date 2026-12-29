@@ -283,8 +283,9 @@ output:                               # with the skill loaded, is the answer rig
 
 Every case runs `--runs` times. A skill regresses when its pass rate drops by more than
 `--max-drop` or significantly (Fisher's exact), or when a case that passed every baseline
-run now fails most runs (one-off failures are flagged as *newly flaky*, advisory). Each
-run stores a fingerprint (model, judge model, Verdict version, SKILL.md hashes), so the
+run now fails most runs (one-off failures are flagged as *newly flaky*, advisory). A case
+whose calls failed or were not judged is *not tested*: that also exits **2**, and no
+baseline is written from such a run. Each run stores a fingerprint (model, judge model, Verdict version, SKILL.md hashes), so the
 report says what changed. Trigger checks simulate skill selection with a catalog prompt:
 a proxy for runtime loading, not the runtime itself. Run it on skill edits, model
 changes and on a weekly schedule. Example: [examples/skills](examples/skills).
@@ -466,8 +467,8 @@ Then one of three conclusions, from a rule you can read and disagree with:
 
 | Verdict | When |
 |---|---|
-| ❌ **Do not move** | A regression on a case at `--block-on-severity` or above, **or** a drop of at least `--max-pass-rate-drop` that is significant at `--significance` |
-| ⚠️ **Move with caveats** | Anything else worth naming: a lesser regression, a big drop this suite cannot prove, a case that became flaky, too few cases to detect the drop the rule allows, or runs that errored |
+| ❌ **Do not move** | A regression on a case at `--block-on-severity` or above, **or** a drop of at least `--max-pass-rate-drop` that is significant at `--significance`, **or** nothing to go on: most cases were not tested, or none passed on either model |
+| ⚠️ **Move with caveats** | Anything else worth naming: a lesser regression, a big drop this suite cannot prove, a case that became flaky or was not tested, too few cases to detect the drop the rule allows, or runs that errored |
 | ✅ **Safe to move** | No regression and nothing to name |
 
 Exit code is **2** for "do not move", 0 otherwise. The reasoning behind each

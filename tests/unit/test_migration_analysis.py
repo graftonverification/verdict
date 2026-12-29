@@ -14,6 +14,7 @@ from verdict.migration.analysis import (
     compare_cost,
     decide,
 )
+from verdict.migration.report import render_migration_markdown
 from verdict.models.schemas import TestPrompt
 
 TRIALS = 3
@@ -414,6 +415,69 @@ class TestVerdictRule:
     def test_the_thresholds_used_are_recorded_in_the_verdict(self):
         t = MigrationThresholds(max_pass_rate_drop=0.1, significance=0.01, block_on_severity="low")
         assert _verdict(thresholds=t).thresholds == t
+
+
+# ---------------------------------------------------------------------------
+# Nothing was measured
+# ---------------------------------------------------------------------------
+
+
+class TestUntestedCases:
+    """An agent that crashed on both models once ended in "safe to move"."""
+
+    IDS = [f"c{i}" for i in range(80)]
+
+    def _report(self, old: dict, new: dict, ids=None):
+        """`old` / `new`: {case id: fields for each of its outcomes}; other cases pass."""
+        cases = [_case(i, severity="critical") for i in ids or self.IDS]
+
+        def side(model: str, special: dict) -> SideRun:
+            run = _side(model, {c.id: 0 if c.id in special else TRIALS for c in cases})
+            run.outcomes = [
+                o.model_copy(update=special.get(o.case_id, {})) for o in run.outcomes
+            ]
+            return run
+
+        return analyze_migration(cases, side("old", old), side("new", new))
+
+    @pytest.mark.parametrize(
+        "no_result",
+        [{"error": "TimeoutError"}, {"judge_error": True}, {"no_steps": True}],
+        ids=["crashed", "not judged", "no steps"],
+    )
+    def test_one_case_of_many_is_named_and_never_unchanged(self, no_result):
+        report = self._report({"c7": no_result}, {"c7": no_result})
+        assert [c.case_id for c in report.untested] == ["c7"] and report.unchanged == 79
+        assert report.verdict.decision == "move_with_caveats"
+        assert "1 case(s) were not tested: `c7` (critical)" in report.verdict.caveats
+        md = render_migration_markdown(report)
+        assert "79 unchanged, 1 not tested:\n\n- `c7` (critical)" in md
+
+    def test_when_most_cases_were_not_tested_there_is_no_move(self):
+        crashed = dict.fromkeys(self.IDS[:41], {"error": "KeyError: 'sku'"})
+        report = self._report(crashed, crashed)
+        assert report.verdict.decision == "do_not_move"
+        assert "41 of 80 cases were not tested" in report.verdict.reason
+
+    def test_when_nothing_passed_on_either_model_there_is_no_move(self):
+        failed = dict.fromkeys(self.IDS, {})
+        report = self._report(failed, failed)
+        assert not report.untested and report.verdict.decision == "do_not_move"
+        assert "no case passed on either model" in report.verdict.reason
+
+    def test_a_case_that_only_crashes_on_the_new_model_is_a_regression(self):
+        report = self._report({}, {"c7": {"error": "KeyError: 'sku'"}})
+        assert [c.case_id for c in report.regressions] == ["c7"]
+        assert report.verdict.decision == "do_not_move"
+
+    def test_a_case_nobody_judged_on_the_new_model_is_not_a_regression(self):
+        report = self._report({}, {"c7": {"judge_error": True}})
+        assert not report.regressions and [c.case_id for c in report.untested] == ["c7"]
+
+    def test_a_crash_on_the_old_model_matters_only_if_the_new_one_fails_too(self):
+        crash = {"c7": {"error": "TimeoutError"}}
+        assert not self._report(crash, {}).untested
+        assert [c.case_id for c in self._report(crash, {"c7": {}}).untested] == ["c7"]
 
 
 # ---------------------------------------------------------------------------
