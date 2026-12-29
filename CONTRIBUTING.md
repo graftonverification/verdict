@@ -73,7 +73,7 @@ The security boundary tests in `tests/security/test_adaptive_boundary.py` verify
 
 ## Reporting vulnerabilities
 
-If you discover a security vulnerability in Verdict itself, please open a GitHub issue marked
-**[SECURITY]**. Do not open a public issue for vulnerabilities in third-party systems that
-Verdict is used to evaluate — those should be reported to the relevant vendor via their
-responsible disclosure process.
+If you discover a security vulnerability in Verdict itself, please tell us by email and do not
+open a public issue: [SECURITY.md](SECURITY.md) has the address and what helps us. Do not open a
+public issue either for vulnerabilities in third-party systems that Verdict is used to evaluate —
+those should be reported to the relevant vendor via their responsible disclosure process.
