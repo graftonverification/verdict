@@ -125,7 +125,7 @@ def test_trajectory_failures_row():
     md = render_markdown(_diff([case], base, head))
     assert "| Trajectory failures | 0 | 4 | |" in md
     # Two rules are broken; the forbidden action is the one to read first.
-    assert "trajectory: called forbidden tool `delete_account`" in md
+    assert "`trajectory: called forbidden tool 'delete_account'`" in md
 
 
 # --- verdict trajectory -----------------------------------------------------
@@ -150,7 +150,7 @@ def test_evaluate_traces_and_render():
     assert rep.mean_tool_recall == pytest.approx(0.75)
     md = render_trajectory_markdown(rep)
     assert md.startswith(TRAJECTORY_MARKER) and "1/3 pass" in md
-    assert "| `bad` | expected lookup_order → refund (in order), got refund |" in md
+    assert "| `bad` | `expected lookup_order → refund (in order), got refund` |" in md
 
 
 def test_trajectory_cli(tmp_path, monkeypatch):

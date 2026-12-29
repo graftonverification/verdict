@@ -101,14 +101,17 @@ def test_when_asking_again_fails_the_doubt_is_reported(repo, monkeypatch):
 
     def flaky(checkout, config, runs, only=None):
         if only is not None:
-            raise RuntimeError("target run failed: 503 overloaded")
+            raise RuntimeError("target run failed in /tmp/x:\nTraceback …\nOSError: 503 overloaded")
         return real(checkout, config, runs, only)
 
     monkeypatch.setattr(ci_diff, "_run_side", flaky)
     result, data, late, md = _run(monkeypatch, repo, ScriptedJudge(first=4))
-    assert result.exit_code == 2 and "Could not ask again" in result.output
+    assert result.exit_code == 2
+    assert "Could not ask again: OSError: 503 overloaded" in result.output
     assert late["status"] == "unclear" and data["recheck_runs"] == 0
     assert "⚠️ Verdict: not clear" in md
+    assert "1 case(s) looked worse and should have been asked again" in md
+    assert "that run failed: `OSError: 503 overloaded`" in md
 
 
 def test_a_clear_result_is_not_asked_again(repo, monkeypatch):

@@ -79,6 +79,8 @@ def render_markdown(result: DiffResult) -> str:
         head = "### ⚠️ Verdict: not clear, a case may have got worse"
     elif result.regressions:
         head = "### ⚠️ Verdict: gate passed, some cases regressed"
+    elif result.unclear:
+        head = "### ⚠️ Verdict: gate passed, some cases may be worse"
     else:
         head = "### ✅ Verdict: no regression"
     lines += [
@@ -97,6 +99,12 @@ def render_markdown(result: DiffResult) -> str:
             "sides. The new answers decide.",
             "",
         ]
+    if result.recheck_error:
+        lines += [
+            f"{len(result.unclear)} case(s) looked worse and should have been asked again, but "
+            f"that run failed: {_code(result.recheck_error)}",
+            "",
+        ]
 
     breaches = result.gate.breaches
     if breaches:
@@ -113,8 +121,9 @@ def render_markdown(result: DiffResult) -> str:
     if result.unclear:
         lines += [f"#### Not clear ({len(result.unclear)})", "", "| Case | Base | Head | p |", "|---|---|---|---|"]
         lines += _worse_rows(result.unclear)
+        setting = "recheck_runs" if result.recheck_runs else "runs"
         lines += ["", "They may be worse; these runs cannot tell. Read the answers, or raise "
-                  "`runs` in `verdict.yaml`.", ""]
+                  f"`{setting}` in `verdict.yaml`.", ""]
 
     if result.untested:
         lines += [f"#### Not tested ({len(result.untested)})", "", "| Case | Why | First error |", "|---|---|---|"]
@@ -134,7 +143,7 @@ def render_markdown(result: DiffResult) -> str:
             "|---|---|---|",
         ]
         for c in failing[:_MAX_ROWS]:
-            why = _cell(c.head_failures[0]) if c.head_failures else "—"
+            why = _code(c.head_failures[0], 60) if c.head_failures else "—"
             head = f"{_runs(c.head)} flaky" if c.head.flaky else _runs(c.head)
             lines.append(f"| `{_cell(c.case_id, 40)}` | {head} | {why} |")
         if len(failing) > _MAX_ROWS:
@@ -289,7 +298,7 @@ def render_calibration_markdown(result: CalibrationResult) -> str:
         for i in dis[:_MAX_ROWS]:
             lines.append(
                 f"| `{_cell(i.id, 30)}` | {_label(i.human_passed)} | {_label(i.judge_passed)} "
-                f"| {_cell(i.judge_reasoning)} |"
+                f"| {_code(i.judge_reasoning, 60) if i.judge_reasoning else '—'} |"
             )
         if len(dis) > _MAX_ROWS:
             lines.append(f"| … | | | {len(dis) - _MAX_ROWS} more in the JSON report |")
@@ -365,7 +374,7 @@ def render_trajectory_markdown(report: TrajectoryReport) -> str:
         for t in failing[:_MAX_ROWS]:
             first = t.result.errors[0].detail
             more = f" (+{len(t.result.errors) - 1} more)" if len(t.result.errors) > 1 else ""
-            lines.append(f"| `{_cell(t.trace_id, 24)}` | {_cell(first, 70)}{more} |")
+            lines.append(f"| `{_cell(t.trace_id, 24)}` | {_code(first, 70)}{more} |")
         if len(failing) > _MAX_ROWS:
             lines.append(f"| … | {len(failing) - _MAX_ROWS} more in the JSON report |")
         lines.append("")
@@ -373,7 +382,7 @@ def render_trajectory_markdown(report: TrajectoryReport) -> str:
     if warned:
         lines += [f"#### Warnings ({len(warned)})", "", "| Trace | Warning |", "|---|---|"]
         for t in warned[:_MAX_ROWS]:
-            lines.append(f"| `{_cell(t.trace_id, 24)}` | {_cell(t.result.warnings[0].detail, 70)} |")
+            lines.append(f"| `{_cell(t.trace_id, 24)}` | {_code(t.result.warnings[0].detail, 70)} |")
         lines.append("")
     if report.finding_counts:
         lines += ["#### Findings by check", "", "| Check | Count |", "|---|---|"]

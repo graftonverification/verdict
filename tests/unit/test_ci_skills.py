@@ -420,6 +420,51 @@ def test_one_failed_call_neither_fails_a_case_nor_hides_it(workspace):
     assert compare(head, _run(workspace, runs=3)).passed
 
 
+def _mixed(always: int, never: int, slips: int | None = None, lost: str = ""):
+    """Cases a (passes) and b (never passes), maybe c; `lost` names cases with a failed call."""
+    counts = {"a": always, "b": never} | ({} if slips is None else {"c": slips})
+    cases = [_case(i, n) for i, n in counts.items()]
+    for c in cases:
+        if c.id in lost:
+            c.runs[-1] = skills_mod._no_result(2, "529 overloaded")
+    return _report({"s": cases})
+
+
+def test_one_failed_call_does_not_shift_the_pass_rate():
+    result = compare(_mixed(3, 0, lost="a"), _mixed(3, 0))
+    assert result.passed and result.skills[0].delta == 0
+
+
+def test_a_failed_call_elsewhere_does_not_hide_a_case_that_slipped():
+    slipped = compare(_mixed(3, 0, slips=2), _mixed(3, 0, slips=3))
+    also_lost = compare(_mixed(3, 0, slips=2, lost="b"), _mixed(3, 0, slips=3))
+    assert not slipped.passed and not also_lost.passed
+    assert slipped.skills[0].delta == pytest.approx(also_lost.skills[0].delta)
+
+
+def test_a_case_without_a_result_is_not_called_a_regression():
+    head = _mixed(3, 0)
+    head.skills[0].cases[0].runs = [skills_mod._no_result(i, "503") for i in range(3)]
+    result = compare(head, _mixed(3, 0))
+    assert not result.passed and not result.regressions and result.untested == ["s/a"]
+    assert "⚠️ Skills: 1 case(s) not tested" in render_skills_markdown(result)
+
+
+def test_cli_names_what_stopped_it(workspace, monkeypatch):
+    import verdict.ci.diff as diff_mod
+    from verdict.cli import main
+
+    monkeypatch.setattr(skills_mod, "llm_router", lambda model: keyword_router)
+    monkeypatch.setattr(skills_mod, "llm_responder", lambda model: echo_responder)
+    monkeypatch.setattr(diff_mod, "llm_judge", lambda model: GOOD_JUDGE)
+    monkeypatch.chdir(workspace)
+    assert CliRunner().invoke(main, ["skills", "--tests", "tests"]).exit_code == 0
+    monkeypatch.setattr(skills_mod, "llm_responder", lambda model: _down)
+    out = CliRunner().invoke(main, ["skills", "--tests", "tests"])
+    assert out.exit_code == 2 and "✗ 1 case(s) not tested" in out.output
+    assert "regressed" not in out.output
+
+
 def test_when_no_run_passes_now_or_before_nothing_was_compared(workspace):
     def never(prompts, results):
         return judge_by(lambda r: False)(prompts, results)

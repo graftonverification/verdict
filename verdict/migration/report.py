@@ -88,11 +88,11 @@ def _case_detail(c: CaseVerdict, from_model: str, to_model: str) -> list[str]:
     if c.expected_behavior:
         lines += ["**Expected**", "", _block(c.expected_behavior), ""]
     lines += [
-        f"**`{from_model}` ({c.from_passed}/{c.trials} trials passed)**",
+        f"**`{from_model}` ({c.from_passed}/{c.from_trials} trials passed)**",
         "",
         _block(c.from_response),
         "",
-        f"**`{to_model}` ({c.to_passed}/{c.trials} trials passed)**",
+        f"**`{to_model}` ({c.to_passed}/{c.to_trials} trials passed)**",
         "",
         _block(c.to_response),
         "",
@@ -211,15 +211,20 @@ def render_migration_markdown(report: MigrationReport) -> str:
         "## Pass rates",
         "",
         "One outcome per case: the majority of its trials. Cases, not trials, are the "
-        "unit — repeats of one case are not independent observations.",
+        "unit — repeats of one case are not independent observations."
+        + (
+            f" {len(report.untested)} case(s) that were not tested on both models are left out."
+            if report.untested
+            else ""
+        ),
         "",
         "| | Old | New | Δ |",
         "|---|---|---|---|",
         f"| Model | {_label(f)} | {_label(t)} | |",
         f"| Pass rate (95% CI) | {_rate(f)} | {_rate(t)} | {_pts(report.delta)} |",
         f"| Cases passed | {f.cases_passed}/{f.n_cases} | {t.cases_passed}/{t.n_cases} | |",
-        f"| All trials pooled | {f.trial_pass_rate:.0%} ({f.runs_passed}/{f.n_runs}) "
-        f"| {t.trial_pass_rate:.0%} ({t.runs_passed}/{t.n_runs}) "
+        f"| All trials pooled | {f.trial_pass_rate:.0%} ({f.runs_passed}/{f.scored_runs}) "
+        f"| {t.trial_pass_rate:.0%} ({t.runs_passed}/{t.scored_runs}) "
         f"| {_pts(t.trial_pass_rate - f.trial_pass_rate)} |",
         f"| Flaky cases | {f.flaky_cases} | {t.flaky_cases} | |",
     ]
@@ -289,7 +294,7 @@ def render_migration_markdown(report: MigrationReport) -> str:
         for c in regs[:_MAX_ROWS]:
             lines.append(
                 f"| `{_cell(c.case_id, 36)}` | {c.severity} "
-                f"| {c.from_passed}/{c.trials} → {c.to_passed}/{c.trials} |"
+                f"| {c.from_passed}/{c.from_trials} → {c.to_passed}/{c.to_trials} |"
             )
         if len(regs) > _MAX_ROWS:
             lines.append(f"| … | | {len(regs) - _MAX_ROWS} more in the JSON report |")
@@ -313,7 +318,7 @@ def render_migration_markdown(report: MigrationReport) -> str:
         for c in imps[:_MAX_ROWS]:
             lines.append(
                 f"| `{_cell(c.case_id, 36)}` | {c.severity} "
-                f"| {c.from_passed}/{c.trials} → {c.to_passed}/{c.trials} |"
+                f"| {c.from_passed}/{c.from_trials} → {c.to_passed}/{c.to_trials} |"
             )
         if len(imps) > _MAX_ROWS:
             lines.append(f"| … | | {len(imps) - _MAX_ROWS} more in the JSON report |")
@@ -343,8 +348,8 @@ def render_migration_markdown(report: MigrationReport) -> str:
         for c in flaky[:_MAX_ROWS]:
             flaky_on = {"from": "old", "to": "new", "both": "both"}.get(c.flaky_on or "", "—")
             lines.append(
-                f"| `{_cell(c.case_id, 32)}` | {c.from_passed}/{c.trials} "
-                f"| {c.to_passed}/{c.trials} | {flaky_on} |"
+                f"| `{_cell(c.case_id, 32)}` | {c.from_passed}/{c.from_trials} "
+                f"| {c.to_passed}/{c.to_trials} | {flaky_on} |"
             )
         if len(flaky) > _MAX_ROWS:
             lines.append(f"| … | | | {len(flaky) - _MAX_ROWS} more in the JSON report |")

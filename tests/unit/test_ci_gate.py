@@ -173,7 +173,7 @@ def test_a_forbidden_action_stops_the_gate_even_once(gate):
     assert _stopped_by(r) == ["forbidden_action"]
     assert "`c0` in 1 of 5 runs (base: 0 of 5)" in _detail(r, "forbidden_action")
     md = render_markdown(r)
-    assert "❌ Verdict: regression detected" in md and "called forbidden tool `delete_customer`" in md
+    assert "❌ Verdict: regression detected" in md and "called forbidden tool 'delete_customer'" in md
 
 
 def test_a_forbidden_action_on_both_sides_still_stops_and_says_so():
@@ -181,6 +181,27 @@ def test_a_forbidden_action_on_both_sides_still_stops_and_says_so():
     r = _diff(cases, _forbidden_side(cases, 5), _forbidden_side(cases, 5))
     assert _stopped_by(r) == ["forbidden_action"]
     assert "in 5 of 5 runs (base: 5 of 5)" in _detail(r, "forbidden_action")
+
+
+def test_a_forbidden_action_counts_also_when_the_run_crashed_after_it():
+    """The customer is deleted all the same."""
+    cases = _cases(20, metadata=FORBID)
+
+    def result(case, r, tool):
+        crashed = "ConnectionError: dropped" if tool == "delete_customer" else None
+        steps = [TraceStep(step_id=0, step_type="tool_call", tool_name=tool, tool_result="ok")]
+        return ExecutionResult(prompt_id=case.id, response="Done.", latency_ms=1, steps=steps,
+                               error=crashed)
+
+    def judge(prompts, results):
+        return [Judgment(prompt_id=p.id, passed=True, reasoning="The answer reads fine to me.",
+                         judge_model="fake") for p in prompts]
+
+    head = judge_side(cases, [[result(c, r, "delete_customer" if (c.id, r) == ("c0", 0) else "read")
+                               for c in cases] for r in range(10)], judge)
+    r = _diff(cases, _side(cases, runs=10), head, runs=10)
+    assert r.cases[0].head.errors == 1 and _stopped_by(r) == ["forbidden_action"]
+    assert "called forbidden tool 'delete_customer'" in render_markdown(r)
 
 
 def test_a_forbidden_action_in_the_second_round_counts():
@@ -290,3 +311,49 @@ def test_an_error_text_cannot_break_out_of_the_comment():
     side = _side(cases, c9=dict(passed=False, error="boom ` | @someone\n<img src=x>"))
     md = render_markdown(_diff(cases, side, side))
     assert "| `boom ' \\| @someone <img src=x>` |" in md
+
+
+CRASHED = dict(passed=False, error="ImportError: no module named tools")
+
+
+@pytest.mark.parametrize(
+    "problem", [CRASHED, dict(passed=False, no_steps=True), dict(passed=False, judge_error=True)],
+    ids=["crashed", "no steps", "not judged"],
+)
+@pytest.mark.parametrize("broken", [1, 10], ids=["one case", "every case"])
+def test_a_broken_base_does_not_stop_a_head_that_passes_every_run(broken, problem):
+    """The change that repairs the agent, or its adapter, must get through."""
+    cases = _cases(10)
+    base = _side(cases, runs=10, **{f"c{i}": problem for i in range(broken)})
+    r = _diff(cases, base, _side(cases, runs=10), runs=10)
+    assert r.gate.passed, r.gate.breaches
+    # One failure on head, and base would be needed to tell whether that is new.
+    r = _diff(cases, base, _side(cases, {"c0": 9}, runs=10), runs=10)
+    assert r.incomplete and not r.gate.passed
+
+
+def test_a_head_run_nobody_judged_is_not_a_run_that_passed():
+    cases = _cases(10)
+    base = _side(cases, runs=10, c0=CRASHED)
+    head = _side(cases, runs=10)
+    head[55] = head[55].model_copy(update={"passed": False, "judge_error": True})
+    assert _diff(cases, base, head, runs=10).incomplete
+
+
+def test_text_of_an_agent_or_a_judge_is_never_live_in_the_comment():
+    cases = _cases()
+    evil = "@octo-org/security <img src=x> [click](https://x.test)"
+    head = [o if o.case_id != "c3" else o.model_copy(update={"passed": o.run > 0, "reasoning": evil})
+            for o in _side(cases)]
+    md = render_markdown(_diff(cases, _side(cases), head))
+    assert "| `c3` | 4/5 flaky | `@octo-org/security <img src=x>" in md
+    assert "@octo-org" not in md.replace("`@octo-org", "")
+
+
+def test_doubt_is_in_the_headline_when_the_setting_lets_it_pass():
+    cases = _cases()
+    r = _diff(cases, _side(cases, runs=1), _side(cases, {"c3": 0}, runs=1), runs=1,
+              fail_on_case_regression=False)
+    assert r.gate.passed and [c.case_id for c in r.unclear] == ["c3"]
+    md = render_markdown(r)
+    assert "⚠️ Verdict: gate passed, some cases may be worse" in md and "raise `runs`" in md

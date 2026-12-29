@@ -847,7 +847,7 @@ def skills_cmd(
         table.add_row(
             c.skill,
             "–" if c.base_rate is None else f"{c.base_rate:.0%}",
-            "–" if c.untested and not c.head_rate else f"{c.head_rate:.0%}",
+            "–" if c.head_rate is None else f"{c.head_rate:.0%}",
             c.status,
         )
     console.print(table)
@@ -866,7 +866,13 @@ def skills_cmd(
         console.print(f"[green]✓[/green] Baseline written: {baseline}")
         return
     if not result.passed:
-        console.print(f"[bold red]✗ {len(result.regressions)} skill(s) regressed[/bold red]")
+        if result.regressions:
+            why = f"{len(result.regressions)} skill(s) regressed"
+        elif result.untested:
+            why = f"{len(result.untested)} case(s) not tested"
+        else:
+            why = "Nothing was compared"
+        console.print(f"[bold red]✗ {why}[/bold red]")
         sys.exit(2)
     console.print("[bold green]✓ No skill regressions[/bold green]")
 

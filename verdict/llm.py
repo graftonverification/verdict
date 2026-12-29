@@ -21,3 +21,17 @@ def message_text(message: Any) -> str:
         if isinstance(text, str):
             parts.append(text)
     return "".join(parts)
+
+
+def read_verdict(answer: dict[str, Any], key: str = "passed") -> bool:
+    """The judge's pass or fail, or ValueError when it gave none.
+
+    Some models write it as text, and bool("false") is True. An answer without a verdict is
+    not a failure either: nobody judged that run.
+    """
+    value = answer.get(key)
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    if not isinstance(value, bool):
+        raise ValueError(f"the judge's answer has no usable {key!r}: {value!r}")
+    return value

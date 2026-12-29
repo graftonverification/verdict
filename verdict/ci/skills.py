@@ -27,8 +27,9 @@ cases that passed every baseline run but fail now. A skill regresses when its dr
 significant or larger than ``max_drop``.
 
 A run whose model call failed, or that nobody judged, counts neither as a pass nor as a
-failure. A case with mostly such runs is not tested, and then the check does not pass and
-no baseline is written: an outage must not look like "no regressions", now or later.
+failure. Every case has the same weight in the comparison, so such a run does not shift it.
+A case with mostly such runs is not tested, and then the check does not pass and no baseline
+is written: an outage must not look like "no regressions", now or later.
 
 The fingerprint (model, judge model, verdict version, a hash of each SKILL.md) is
 stored with every run, so a regression can be traced to what changed.
@@ -431,8 +432,10 @@ SkillStatus = Literal["regressed", "improved", "unchanged", "new", "missing", "u
 class SkillComparison(BaseModel):
     skill: str
     status: SkillStatus
-    base_rate: float | None = None
-    head_rate: float
+    base_rate: float | None = Field(
+        default=None, description="Mean pass rate per case, over the cases tested both times."
+    )
+    head_rate: float | None = Field(default=None, description="The same for this run.")
     delta: float | None = None
     p_value: float | None = None
     skill_changed: bool = False
@@ -482,6 +485,12 @@ def _fingerprint_changes(base: Fingerprint, head: Fingerprint) -> list[str]:
     return changes
 
 
+def _mean_rate(cases: list[CaseResult]) -> float | None:
+    """Mean pass rate per case, or None without any result."""
+    rates = [c.passed / c.n for c in cases if c.n]
+    return sum(rates) / len(rates) if rates else None
+
+
 def compare(
     head: SkillRunReport,
     baseline: SkillRunReport | None,
@@ -499,13 +508,21 @@ def compare(
                 SkillComparison(
                     skill=cur.skill,
                     status="untested" if untested else "new",
-                    head_rate=cur.pass_rate,
+                    head_rate=_mean_rate(cur.cases),
                     untested=untested,
                 )
             )
             continue
-        delta = cur.pass_rate - base.pass_rate if cur.n else 0.0
-        p = fisher_exact(base.passed, base.n - base.passed, cur.passed, cur.n - cur.passed)
+        # A case without a result on one side is left out of both: it is named as not tested.
+        blind = {c.id for c in [*base.cases, *cur.cases] if not c.tested}
+        was = [c for c in base.cases if c.id not in blind]
+        now = [c for c in cur.cases if c.id not in blind]
+        base_rate, head_rate = _mean_rate(was), _mean_rate(now)
+        delta = head_rate - base_rate if head_rate is not None and base_rate is not None else 0.0
+        (bk, bn), (hk, hn) = (
+            (sum(c.passed for c in side), sum(c.n for c in side)) for side in (was, now)
+        )
+        p = fisher_exact(bk, bn - bk, hk, hn - hk)
         base_solid = {c.id for c in base.cases if c.tested and c.passed == c.n}
         slipped = [c for c in cur.cases if c.id in base_solid and c.tested and c.passed < c.n]
         newly_failing = [c.id for c in slipped if 2 * c.passed < c.n]
@@ -525,8 +542,8 @@ def compare(
             SkillComparison(
                 skill=cur.skill,
                 status=status,
-                base_rate=base.pass_rate,
-                head_rate=cur.pass_rate,
+                base_rate=base_rate,
+                head_rate=head_rate,
                 delta=delta,
                 p_value=p,
                 skill_changed=base.sha != cur.sha,
@@ -542,7 +559,7 @@ def compare(
         if base.skill not in seen:
             comparisons.append(
                 SkillComparison(
-                    skill=base.skill, status="missing", base_rate=base.pass_rate, head_rate=0.0
+                    skill=base.skill, status="missing", base_rate=_mean_rate(base.cases)
                 )
             )
     both = [*head.skills, *(baseline.skills if baseline else [])]
@@ -601,13 +618,12 @@ def render_skills_markdown(result: SkillCompareResult) -> str:
     lines += ["| Skill | Base | Now | p |", "|---|---|---|---|"]
     icon = {"regressed": "🔻", "improved": "🔺", "unchanged": "", "new": "🆕", "missing": "❓",
             "untested": "⚠️"}
-    rates = {s.skill: s.pass_rate if s.n else None for s in result.report.skills}
     for c in result.skills:
         p = "–" if c.p_value is None else f"{c.p_value:.2f}"
         edited = " ✎" if c.skill_changed else ""
         lines.append(
             f"| {icon[c.status]} {c.skill}{edited} | {_pct(c.base_rate)} "
-            f"| {_pct(rates.get(c.skill))} | {p} |"
+            f"| {_pct(c.head_rate)} | {p} |"
         )
     lines.append("")
 

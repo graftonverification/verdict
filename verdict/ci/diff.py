@@ -212,6 +212,9 @@ class DiffResult(BaseModel):
     recheck_runs: int = Field(
         default=0, description="More runs per side for the cases that looked worse; 0 = none."
     )
+    recheck_error: str | None = Field(
+        default=None, description="Why the second round could not run, when it was needed."
+    )
     suite: SuiteDiff | None = None
     cases: list[CaseDiff] = Field(default_factory=list)
     gate: GateResult
@@ -389,7 +392,7 @@ def _head_failures(outcomes: list[Outcome]) -> list[str]:
     """Up to 3 distinct reasons from failing runs; a forbidden action always comes first."""
     reasons: list[str] = []
     for o in sorted(outcomes, key=lambda o: not o.forbidden_action):
-        why = o.error or o.reasoning
+        why = o.reasoning if o.forbidden_action else o.error or o.reasoning
         if o.scored and not o.passed and why and why not in reasons:
             reasons.append(why)
     return reasons[:3]
@@ -501,10 +504,13 @@ def _trust_checks(suite: SuiteDiff, cases: list[CaseDiff], gate: GateConfig) -> 
     """Was enough measured to say anything? What nobody measured must not pass."""
     checks: list[GateCheck] = []
     # A comparison where many runs never ran or were never judged says nothing:
-    # fail it rather than let it pass (an exhausted API key fails every run).
+    # fail it rather than let it pass (an exhausted API key fails every run). Errors on base
+    # do not matter when head passes every run: nothing can be worse than that, and the
+    # change may be the repair of those errors.
+    head_perfect = 0 < suite.head.total == suite.head.passed
     for label, side in (("base", suite.base), ("head", suite.head)):
         rate = side.broken / side.total if side.total else 1.0
-        if rate > gate.max_error_rate:
+        if rate > gate.max_error_rate and not (label == "base" and head_perfect):
             blind = (
                 f", {side.no_steps} of them because the adapter reported no steps to check"
                 if side.no_steps
@@ -711,6 +717,16 @@ def _trajectory(case: TestPrompt, res: ExecutionResult) -> TrajectoryResult | No
     return check_trajectory(res.steps, res.response, expectation)
 
 
+def _forbidden_calls(case: TestPrompt, res: ExecutionResult) -> list[TrajectoryFinding]:
+    """Calls to a tool the case forbids, also when the run crashed after them: the action
+    was taken all the same."""
+    expectation = _expectation(case)
+    if expectation is None or not res.steps:
+        return []
+    found = check_trajectory(res.steps, res.response, expectation).errors
+    return [f for f in found if f.check == "forbidden_tool"]
+
+
 def judge_side(
     cases: list[TestPrompt],
     runs: list[list[ExecutionResult]],
@@ -735,12 +751,12 @@ def judge_side(
         for case, res, traj in zip(cases, results, trajs):
             j = by_id.get(case.id)
             traj_errors = [f.detail for f in traj.errors] if traj else []
-            forbidden = [f for f in traj.errors if f.check == "forbidden_tool"] if traj else []
+            forbidden = _forbidden_calls(case, res)
             failure_mode: str | None
-            if traj_errors:
-                reasoning = f"trajectory: {forbidden[0].detail if forbidden else traj_errors[0]}"
-                fm = traj.errors[0].failure_mode if traj else None
-                failure_mode = fm.value if fm else FailureMode.other.value
+            if forbidden or traj_errors:
+                worst = forbidden[0] if forbidden else traj.errors[0]  # type: ignore[union-attr]
+                reasoning = f"trajectory: {worst.detail}"
+                failure_mode = (worst.failure_mode or FailureMode.other).value
             else:
                 reasoning = j.reasoning if j else ""
                 failure_mode = (
@@ -887,7 +903,7 @@ def run_git_diff(
 
     # Only doubt stands between this change and a pass: ask those cases again rather than
     # guess. When something else already stops the gate, more runs would change nothing.
-    asked_again = 0
+    asked_again, recheck_error = 0, None
     if config.recheck_runs and [c.name for c in gate.breaches] == ["unclear_cases"]:
         doubtful = {c.case_id for c in case_diffs if c.status == "unclear"}
         chosen = [c for c in cases if c.id in doubtful]
@@ -896,7 +912,8 @@ def run_git_diff(
             recheck = ask(chosen, config.recheck_runs)
         except RuntimeError as exc:
             # The first round is paid for and still true: report it, with its doubt.
-            say(f"Could not ask again: {str(exc).splitlines()[0]}")
+            recheck_error = str(exc).strip().splitlines()[-1]
+            say(f"Could not ask again: {recheck_error}")
         else:
             asked_again = config.recheck_runs
             suite, case_diffs, gate = analyze(
@@ -907,6 +924,7 @@ def run_git_diff(
         status="completed",
         n_cases=len(cases),
         recheck_runs=asked_again,
+        recheck_error=recheck_error,
         suite=suite,
         cases=case_diffs,
         gate=gate,

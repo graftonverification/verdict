@@ -10,7 +10,7 @@ wrong.
 | **Regression** | One case or the whole suite clearly got worse, the agent took a forbidden action, or a limit for cost, latency or steps was exceeded | 2 |
 | **Not clear** | A case may have got worse, and more runs could not settle it | 2 |
 | **Not tested** | A case gave no result, so nobody knows | 2 |
-| **Run incomplete** | More than `gate.max_error_rate` of all runs gave no result | 2 |
+| **Run incomplete** | On one of the versions, more than `gate.max_error_rate` of the runs crashed or gave no result | 2 |
 | **Nothing was compared** | No run passed on either version, so nothing could get worse | 2 |
 
 ## One broken case is enough
@@ -42,13 +42,18 @@ something only when there is doubt (see the table).
 
 - A run that the judge could not score has no result. The same goes for a run without
   steps when the case has an `expected_trajectory`. Neither is a pass or a failure.
+  An answer of the judge that does not say "passed: true" or "passed: false" is no score.
 - A crash of your agent is a failed run: a change can cause it.
 - A case is **not tested** when more than half of its runs on the new version crashed or
   have no result, unless it clearly got worse. The same goes for the old version when the
   new one does not pass every run.
+- Errors on the old version do not matter when the new version passes every run of the
+  whole suite. Nothing can be worse than that, and the change may be the repair.
 
 A tool that a case lists under `forbidden_tools` must never be called. One call in any run
-of the new version stops the gate, also when the old version did the same.
+of the new version stops the gate, also when the old version did the same, and also when
+the run crashed afterwards. For that, the adapter has to return the steps together with
+the error: when it raises, its steps are lost.
 
 ## How often is it right?
 

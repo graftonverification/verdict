@@ -104,8 +104,8 @@ How it works:
 4. Decides **case by case**, because the pass rate of a whole suite hides one broken
    case. A case that clearly got worse fails the gate. A case that only looks worse is
    asked again, `recheck_runs` more times on both refs, and the new answers decide. A case
-   without a result is **not tested**, which is not a pass. The rule and how often it is
-   right: [docs/diff_gate.md](docs/diff_gate.md).
+   without a result is **not tested**, which is not a pass. One call to a forbidden tool
+   fails the gate. The rule and how often it is right: [docs/diff_gate.md](docs/diff_gate.md).
 5. Reports non-determinism from the same runs: per-case and suite **pass@k** (passes
    at least once in k tries: can the agent do it?) and **pass^k** (passes all k tries:
    does it do it reliably?), and flags **flaky** cases that both passed and failed.

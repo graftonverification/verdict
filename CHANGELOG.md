@@ -18,9 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   caching, concurrency and timeouts apply.
   Every case is classified as unchanged pass, unchanged fail, regression,
   improvement, **flaky** — a case that passed 2 of 3 trials on both models is
-  flaky, not a regression — or **not tested**, when its runs crashed or were not judged. The headline pass rate counts cases, not trials (one
-  outcome per case, the majority of its trials), with a Wilson 95% interval per
-  model, Fisher's exact or a seeded bootstrap for the difference, and
+  flaky, not a regression — or **not tested**, when its runs crashed or were not judged on
+  one of the models; such a case is left out of the pass rates. The headline pass
+  rate counts cases, not trials (one outcome per case, the majority of its trials),
+  with a Wilson 95% interval per model, Fisher's exact or a seeded bootstrap for the
+  difference, and
   `min_detectable_drop` to say when "no significant difference" means "too few
   cases to tell". The verdict rule and the reasoning behind each threshold are in
   `docs/model_migration.md`; `--max-pass-rate-drop`, `--significance` and
@@ -57,7 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A case that always passed and now fails most runs gates on its own, a skill that was in
   the baseline and has no results now fails the gate. A case whose calls failed, or that
   nobody judged, is not tested: that fails the gate too, and no baseline is written from
-  such a run.
+  such a run. Every case has the same weight, so one failed call does not shift the rate.
 
 ### Fixed
 
@@ -66,8 +68,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   adapter reports no steps, and about a suite in which no run passed on either ref. All
   of these now fail the gate and are named. A run that the judge could not score counts
   neither as a pass nor as a failure; it used to count as a failure.
-- **A call to a forbidden tool fails the gate even once.** One such call in hundreds of
-  runs used to disappear in the pass rate.
+- **A call to a forbidden tool fails the gate even once**, also when the run crashed
+  afterwards. One such call in hundreds of runs used to disappear in the pass rate.
+- **The judge's verdict is read strictly.** A verdict written as text, `"passed": "false"`,
+  counted as a pass. An answer without a verdict counted as a failure; it is now asked for
+  once more and is otherwise a judge error. The trace judge had the same fault.
+- **Text written by an agent or a judge is shown as inline code** in pull request comments,
+  so it can no longer mention people or load an image there.
 
 ### Changed
 

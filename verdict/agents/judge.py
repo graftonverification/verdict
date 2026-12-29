@@ -31,7 +31,7 @@ import re
 from verdict.agents.prompts.judge_prompt import JUDGMENT_TEMPLATE, SYSTEM_PROMPT
 from verdict.config.settings import get_settings, require_anthropic_api_key
 from verdict.evals.rubrics import get_rubric
-from verdict.llm import message_text
+from verdict.llm import message_text, read_verdict
 from verdict.llm_client import LLMClient, get_client
 from verdict.models.schemas import ExecutionResult, FailureMode, Judgment, TestPrompt
 
@@ -109,8 +109,7 @@ def _judge_one(
 
     Returns a raw dict; validation against Judgment schema happens in the caller.
 
-    Retries once if:
-    - JSON parse fails
+    Retries once if the answer is not JSON or has no usable "passed". Repairs, without a retry:
     - score is out of range (1-5)
     - failure_mode value is not in the enum
     """
@@ -143,14 +142,15 @@ def _judge_one(
 
         try:
             data = _extract_json_object(raw_text)
+            data["passed"] = read_verdict(data)
         except (ValueError, json.JSONDecodeError) as exc:
-            logger.warning("Attempt %d: JSON parse failed: %s", attempt + 1, exc)
+            logger.warning("Attempt %d: unreadable answer: %s", attempt + 1, exc)
             if attempt == 0:
                 # Inject stricter instruction for retry
                 user_msg = (
                     user_msg
                     + "\n\nYour previous response could not be parsed as JSON. "
-                    "Return ONLY a JSON object, nothing else. "
+                    "Return ONLY a JSON object, nothing else, with \"passed\" true or false. "
                     "Start with { and end with }."
                 )
             continue
@@ -306,7 +306,7 @@ def judge_results(
                 judgments.append(
                     Judgment(
                         prompt_id=result.prompt_id,
-                        passed=bool(raw.get("passed", False)),
+                        passed=raw["passed"],
                         score=raw.get("score"),
                         reasoning=raw.get("reasoning", "No reasoning provided by judge."),
                         failure_mode=(
