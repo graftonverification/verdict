@@ -77,11 +77,12 @@ watch: ["prompts/**", "skills/**", "tools/*.json"]
 suite: evals/core.jsonl
 runs: 10
 judge: { model: claude-sonnet-5-5 }
-gate:
-  max_pass_rate_drop: 0.05   # fail if pass rate drops > 5 pts …
+gate:                        # fails when one case clearly got worse, and also …
+  max_pass_rate_drop: 0.05   # … when the whole suite's pass rate drops > 5 pts …
   significance: 0.05         # … and the drop is significant (p < 0.05)
   cost_increase_max: 0.20    # fail if mean cost per run rises > 20%
-# optional: gate.latency_increase_max, gate.fail_on_case_regression,
+# optional: recheck_runs (50), gate.fail_on_case_regression (true),
+#           gate.latency_increase_max,
 #           stats: { method: fisher | bootstrap, bootstrap_iterations, seed,
 #                    k: [1, 5, 10], power: 0.8 }
 ```
@@ -100,19 +101,25 @@ How it works:
 3. Judges every response with the same judge, then reports per-suite and per-case
    pass rate with a Wilson 95% CI, a significance test (Fisher's exact by default,
    bootstrap optional), and cost and latency deltas.
-4. Reports non-determinism from the same runs: per-case and suite **pass@k** (passes
+4. Decides **case by case**, because the pass rate of a whole suite hides one broken
+   case. A case that clearly got worse fails the gate. A case that only looks worse is
+   asked again, `recheck_runs` more times on both refs, and the new answers decide. A case
+   without a result is **not tested**, which is not a pass. The rule and how often it is
+   right: [docs/diff_gate.md](docs/diff_gate.md).
+5. Reports non-determinism from the same runs: per-case and suite **pass@k** (passes
    at least once in k tries: can the agent do it?) and **pass^k** (passes all k tries:
    does it do it reliably?), and flags **flaky** cases that both passed and failed.
    k defaults to `runs`; set `stats.k` for others.
-5. Checks **trajectories** when your adapter reports its steps
+6. Checks **trajectories** when your adapter reports its steps
    (`self.make_result(prompt_id, text, steps=[TraceStep(...), ...])`): a case can
    carry `expected_trajectory` (see `verdict trajectory` below), and degradation checks
    always run. A trajectory failure fails that run without a judge call, so a tool
-   change the text judge can't see still fails the gate. Steps and tool calls per run
-   are compared too (`gate.steps_increase_max`).
-6. Warns (without failing) when the suite is **underpowered**: when `runs × cases`
+   change the text judge can't see still fails the gate. A call to a forbidden tool fails
+   the gate even once. Steps and tool calls per run are compared too
+   (`gate.steps_increase_max`).
+7. Warns (without failing) when the suite is **underpowered**: when `runs × cases`
    can't reliably detect a drop as small as `max_pass_rate_drop`.
-7. Writes `verdict-diff.md` (a PR comment: verdict, regressions, failing cases,
+8. Writes `verdict-diff.md` (a PR comment: verdict, regressions, failing cases,
    summary) and `verdict-diff.json`, and exits **2** if the gate is breached.
 
 | Flag | Default | Description |

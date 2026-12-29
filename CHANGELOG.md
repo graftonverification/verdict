@@ -17,8 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `model` (`--target file.py:Class`); both sides go through `TargetAdapter`, so
   caching, concurrency and timeouts apply.
   Every case is classified as unchanged pass, unchanged fail, regression,
-  improvement or **flaky** — a case that passed 2 of 3 trials on both models is
-  flaky, not a regression. The headline pass rate counts cases, not trials (one
+  improvement, **flaky** — a case that passed 2 of 3 trials on both models is
+  flaky, not a regression — or **not tested**, when its runs crashed or were not judged. The headline pass rate counts cases, not trials (one
   outcome per case, the majority of its trials), with a Wilson 95% interval per
   model, Fisher's exact or a seeded bootstrap for the difference, and
   `min_detectable_drop` to say when "no significant difference" means "too few
@@ -55,11 +55,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fingerprint of model, judge, version and SKILL.md hashes. Exits 2 on regression;
   writes `verdict-skills.md` (PR comment) and `verdict-skills.json`.
   A case that always passed and now fails most runs gates on its own, a skill that was in
-  the baseline and has no results now fails the gate, and a judgment that never comes
-  back counts as a failed run.
+  the baseline and has no results now fails the gate. A case whose calls failed, or that
+  nobody judged, is not tested: that fails the gate too, and no baseline is written from
+  such a run.
+
+### Fixed
+
+- **`verdict diff` no longer passes what nobody tested.** It said "no regression" about a
+  case whose runs all failed on both refs, about an `expected_trajectory` for which the
+  adapter reports no steps, and about a suite in which no run passed on either ref. All
+  of these now fail the gate and are named. A run that the judge could not score counts
+  neither as a pass nor as a failure; it used to count as a failure.
+- **A call to a forbidden tool fails the gate even once.** One such call in hundreds of
+  runs used to disappear in the pass rate.
 
 ### Changed
 
+- **`verdict diff` decides case by case.** One case that clearly got worse now fails the
+  gate: `gate.fail_on_case_regression` is on by default. `false` brings back the old
+  behaviour, where such a case is only named. A case that only looks worse is asked again
+  on both refs, `recheck_runs` (new, default 50) more times, and the new answers decide;
+  if they cannot, the result is "not clear" and the gate fails. The p-value of a case is
+  adjusted for the number of cases and always uses Fisher's exact test, so
+  `stats.method: bootstrap` now applies to the whole suite only. The rule, and how often
+  it is right, is in `docs/diff_gate.md`; `scripts/gate_error_rates.py` measures it.
 - **`AnthropicLLMAdapter` reports its token split.** It already reported a total;
   it now also sets `token_usage` (input/output) and `model_used`, which is what
   lets a report price a Claude run. A total alone cannot be priced.
