@@ -24,6 +24,14 @@ changed. A flaky case still counts in the majority outcome, so a 3/3 → 1/3 dro
 still moves the pass rate and the significance test; it is simply not presented
 as a confirmed per-case regression.
 
+A case that was not tested is **untested**, never "unchanged" and never an "improvement":
+on one of the models more than half of its trials crashed, were not judged, or gave no
+steps for a case that checks them. Such a case is left out of the pass rates and of the
+significance test on both sides, or an outage on the old model would hide a drop on the
+new one. The exception: a case that passed on the old model and crashes on the new one.
+Crashing is something the new model did, so those crashes count as its failures. A single
+trial without a score is simply not counted.
+
 The verdict rule
 ----------------
 ``decide()`` turns the numbers into one of three conclusions. Every threshold is
@@ -33,11 +41,12 @@ implementation. See ``docs/model_migration.md`` for the reasoning behind each.
 
     do_not_move        a regression on a case at or above ``block_on_severity``,
                        or a drop of at least ``max_pass_rate_drop`` that is
-                       significant at ``significance``.
+                       significant at ``significance``, or nothing to go on: most
+                       cases were not tested, or none passed on either model.
     move_with_caveats  anything else worth naming: a lesser regression, a large
-                       but unproven drop, a case that became flaky, too few
-                       cases to detect the drop the thresholds allow, or runs
-                       that errored.
+                       but unproven drop, a case that became flaky or was not
+                       tested, too few cases to detect the drop the thresholds
+                       allow, or runs that errored.
     safe_to_move       no regression and nothing to name.
 
 Cost is deliberately not part of the decision: the decision is about behaviour.
@@ -60,7 +69,9 @@ from verdict.models.schemas import TestPrompt
 from verdict.stats.nondeterminism import is_flaky, min_detectable_drop, pass_at_k, pass_hat_k
 from verdict.stats.proportions import bootstrap_diff, fisher_exact, wilson_interval
 
-CaseStatus = Literal["unchanged_pass", "unchanged_fail", "regression", "improvement", "flaky"]
+CaseStatus = Literal[
+    "unchanged_pass", "unchanged_fail", "regression", "improvement", "flaky", "untested"
+]
 Decision = Literal["safe_to_move", "move_with_caveats", "do_not_move"]
 Severity = Literal["low", "medium", "high", "critical"]
 
@@ -178,6 +189,8 @@ class CaseVerdict(BaseModel):
     category: str = "correctness"
     severity: str = "medium"
     trials: int = 0
+    from_trials: int = Field(default=0, description="Trials with a score on the old model.")
+    to_trials: int = Field(default=0, description="Trials with a score on the new model.")
     from_passed: int = 0
     to_passed: int = 0
     from_rate: float = 0.0
@@ -212,7 +225,7 @@ class SideSummary(BaseModel):
     model: str
     adapter: str = ""
     endpoint: str | None = None
-    n_cases: int = 0
+    n_cases: int = Field(default=0, description="Cases that were tested on both models.")
     cases_passed: int = Field(default=0, description="Cases whose majority of trials passed.")
     pass_rate: float = Field(default=0.0, description="Case-level: cases_passed / n_cases.")
     ci_low: float = 0.0
@@ -227,7 +240,20 @@ class SideSummary(BaseModel):
     pass_hat_k: dict[str, float] = Field(default_factory=dict)
     errors: int = 0
     judge_errors: int = 0
+    no_steps: int = Field(
+        default=0, description="Runs with an expected trajectory but no steps reported."
+    )
     mean_latency_ms: float | None = None
+
+    @property
+    def broken(self) -> int:
+        """Runs that measured nothing."""
+        return self.errors + self.judge_errors + self.no_steps
+
+    @property
+    def scored_runs(self) -> int:
+        """Runs with a pass or a fail. A crash is a fail."""
+        return self.n_runs - self.judge_errors - self.no_steps
 
 
 class MigrationVerdict(BaseModel):
@@ -294,6 +320,10 @@ class MigrationReport(BaseModel):
         return [c for c in self.cases if c.status == "flaky"]
 
     @property
+    def untested(self) -> list[CaseVerdict]:
+        return [c for c in self.cases if c.status == "untested"]
+
+    @property
     def unchanged(self) -> int:
         return sum(1 for c in self.cases if c.status.startswith("unchanged"))
 
@@ -303,28 +333,40 @@ class MigrationReport(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-def classify_case(from_passed: int, to_passed: int, trials: int) -> tuple[CaseStatus, str | None]:
+def classify_case(
+    from_passed: int, to_passed: int, trials: int, to_trials: int | None = None
+) -> tuple[CaseStatus, str | None]:
     """Classify one case from its pass counts. Returns (status, flaky_on).
+
+    ``to_trials`` is needed only when the new model has another number of scored trials.
 
     A case that both passed and failed on either model is flaky, and flaky wins:
     with three trials, 2/3 on both sides is not a regression. Only a case that was
     all-pass on one model and all-fail on the other is called a regression or an
     improvement.
     """
-    if trials <= 0:
+    if to_trials is None:
+        to_trials = trials
+    if trials <= 0 or to_trials <= 0:
         return "unchanged_fail", None
     from_flaky = is_flaky(trials, from_passed)
-    to_flaky = is_flaky(trials, to_passed)
+    to_flaky = is_flaky(to_trials, to_passed)
     if from_flaky or to_flaky:
         side = "both" if from_flaky and to_flaky else ("from" if from_flaky else "to")
         return "flaky", side
-    if from_passed == trials and to_passed == trials:
+    if from_passed == trials and to_passed == to_trials:
         return "unchanged_pass", None
     if from_passed == 0 and to_passed == 0:
         return "unchanged_fail", None
     if from_passed == trials and to_passed == 0:
         return "regression", None
     return "improvement", None
+
+
+def _tested(outcomes: list[Outcome]) -> bool:
+    """At least half of the trials ran and could be scored."""
+    good = sum(1 for o in outcomes if o.scored and o.error is None)
+    return bool(outcomes) and 2 * good >= len(outcomes)
 
 
 def _majority_passed(passed: int, trials: int) -> bool:
@@ -457,8 +499,24 @@ def decide(
             f"p={p_value:.3g} < {t.significance:g}: more than the {t.max_pass_rate_drop:.0%} "
             "this report treats as noise, and unlikely to be chance"
         )
+    untested = [c for c in cases if c.status == "untested"]
+    nothing_passed = bool(cases) and not from_side.cases_passed and not to_side.cases_passed
+    if 2 * len(untested) > len(cases):
+        blockers.append(
+            f"{len(untested)} of {len(cases)} cases were not tested, so nothing here says the "
+            "move is safe: their runs crashed, were not judged, or reported no steps to check"
+        )
+    elif nothing_passed:
+        blockers.append(
+            "no case passed on either model: nothing could get worse, so nothing here says "
+            "the move is safe. Check the agent, the suite and the judge"
+        )
 
     caveats: list[str] = []
+    if untested and 2 * len(untested) <= len(cases):
+        names = ", ".join(f"`{c.case_id}` ({c.severity})" for c in untested[:5])
+        more = f" and {len(untested) - 5} more" if len(untested) > 5 else ""
+        caveats.append(f"{len(untested)} case(s) were not tested: {names}{more}")
     if lesser:
         caveats.append(
             f"{len(lesser)} case(s) below severity {t.block_on_severity} regressed: "
@@ -483,10 +541,9 @@ def decide(
             "(see `verdict sample-size`)"
         )
     for label, side in (("old", from_side), ("new", to_side)):
-        broken = side.errors + side.judge_errors
-        if side.n_runs and broken / side.n_runs > t.max_error_rate:
+        if side.n_runs and side.broken / side.n_runs > t.max_error_rate:
             caveats.append(
-                f"{broken} of {side.n_runs} runs on the {label} model (`{side.model}`) errored "
+                f"{side.broken} of {side.n_runs} runs on the {label} model (`{side.model}`) errored "
                 f"or could not be judged (more than {t.max_error_rate:.0%}): the comparison is "
                 "weaker than it looks"
             )
@@ -517,12 +574,13 @@ def decide(
 # ---------------------------------------------------------------------------
 
 
-def _summary(side: SideRun, cases: list[TestPrompt], per_case: list[tuple[int, int]]) -> SideSummary:
-    """per_case: (passed, trials) per case, in ``cases`` order."""
-    n_cases = len(cases)
+def _summary(side: SideRun, per_case: list[tuple[int, int]]) -> SideSummary:
+    """per_case: (passed, scored trials) of every case that was tested on both models."""
+    n_cases = len(per_case)
     cases_passed = sum(1 for p, t in per_case if _majority_passed(p, t))
     lo, hi = wilson_interval(cases_passed, n_cases)
     n_runs = len(side.outcomes)
+    n_scored = sum(1 for o in side.outcomes if o.scored)
     runs_passed = sum(1 for o in side.outcomes if o.passed)
     ks = sorted({t for _, t in per_case if t >= 1})
     at_k: dict[str, float] = {}
@@ -543,12 +601,13 @@ def _summary(side: SideRun, cases: list[TestPrompt], per_case: list[tuple[int, i
         ci_high=hi,
         n_runs=n_runs,
         runs_passed=runs_passed,
-        trial_pass_rate=runs_passed / n_runs if n_runs else 0.0,
+        trial_pass_rate=runs_passed / n_scored if n_scored else 0.0,
         flaky_cases=sum(1 for p, t in per_case if is_flaky(t, p)),
         pass_at_k=at_k,
         pass_hat_k=hat_k,
         errors=sum(1 for o in side.outcomes if o.error),
         judge_errors=sum(1 for o in side.outcomes if o.judge_error),
+        no_steps=sum(1 for o in side.outcomes if o.no_steps),
         mean_latency_ms=(
             sum(o.latency_ms for o in side.outcomes) / n_runs if n_runs else None
         ),
@@ -634,14 +693,21 @@ def analyze_migration(
         fo = sorted(by_case[case.id]["from"], key=lambda o: o.run)
         to = sorted(by_case[case.id]["to"], key=lambda o: o.run)
         trials = min(len(fo), len(to))
+        fn, tn = sum(1 for o in fo if o.scored), sum(1 for o in to if o.scored)
         fp = sum(1 for o in fo if o.passed)
         tp = sum(1 for o in to if o.passed)
-        from_per_case.append((fp, len(fo)))
-        to_per_case.append((tp, len(to)))
-        status, flaky_on = classify_case(fp, tp, trials)
-        f_rate = fp / len(fo) if fo else 0.0
-        t_rate = tp / len(to) if to else 0.0
+        status, flaky_on = classify_case(fp, tp, fn, tn)
+        crashes_now = fp > 0 and tn > 0 and 2 * tn >= len(to)
+        if not _tested(fo) or not (_tested(to) or crashes_now):
+            status, flaky_on = "untested", None
+        else:
+            from_per_case.append((fp, fn))
+            to_per_case.append((tp, tn))
+        f_rate = fp / fn if fn else 0.0
+        t_rate = tp / tn if tn else 0.0
         worse = to if t_rate <= f_rate else fo
+        if status == "untested":  # say why, not what the other model answered
+            worse = [o for o in (fo if not _tested(fo) else to) if o.error or not o.scored]
         case_verdicts.append(
             CaseVerdict(
                 case_id=case.id,
@@ -650,17 +716,19 @@ def analyze_migration(
                 severity=case.severity,
                 expected_behavior=case.expected_behavior,
                 trials=trials,
+                from_trials=fn,
+                to_trials=tn,
                 from_passed=fp,
                 to_passed=tp,
                 from_rate=f_rate,
                 to_rate=t_rate,
                 delta=t_rate - f_rate,
                 p_value=(
-                    fisher_exact(fp, len(fo) - fp, tp, len(to) - tp) if fo and to else None
+                    fisher_exact(fp, fn - fp, tp, tn - tp) if fn and tn else None
                 ),
                 status=status,
-                from_flaky=is_flaky(len(fo), fp),
-                to_flaky=is_flaky(len(to), tp),
+                from_flaky=is_flaky(fn, fp),
+                to_flaky=is_flaky(tn, tp),
                 flaky_on=flaky_on,  # type: ignore[arg-type]
                 from_response=_pick_response(from_side.responses.get(case.id, []), fo),
                 to_response=_pick_response(to_side.responses.get(case.id, []), to),
@@ -668,8 +736,8 @@ def analyze_migration(
             )
         )
 
-    f_sum = _summary(from_side, cases, from_per_case)
-    t_sum = _summary(to_side, cases, to_per_case)
+    f_sum = _summary(from_side, from_per_case)
+    t_sum = _summary(to_side, to_per_case)
 
     # The test is on case-level outcomes: one Bernoulli per case, so the cases are
     # the independent units and the trials only decide each case's outcome.

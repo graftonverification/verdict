@@ -16,7 +16,7 @@ import re
 from verdict.agents.prompts.trace_judge_prompt import SYSTEM_PROMPT, TRACE_JUDGMENT_TEMPLATE
 from verdict.config.settings import get_settings
 from verdict.evals.trace_rubrics import OVERALL_RUBRIC, STEP_RUBRIC
-from verdict.llm import message_text
+from verdict.llm import message_text, read_verdict
 from verdict.llm_client import LLMClient, get_client
 from verdict.models.trace_schemas import (
     AgentTrace,
@@ -119,8 +119,9 @@ def _judge_one_trace(
 
         try:
             data = _extract_json_object(raw_text)
+            data["overall_passed"] = read_verdict(data, "overall_passed")
         except (ValueError, json.JSONDecodeError) as exc:
-            logger.warning("Attempt %d: JSON parse failed: %s", attempt + 1, exc)
+            logger.warning("Attempt %d: unreadable answer: %s", attempt + 1, exc)
             if attempt == 0:
                 user_msg = (
                     user_msg
@@ -138,6 +139,8 @@ def _judge_one_trace(
 
         # Sanitize step_judgments
         for sj in data.get("step_judgments", []):
+            if isinstance(sj.get("passed"), str):
+                sj["passed"] = sj["passed"].strip().lower() == "true"
             fm = sj.get("failure_mode")
             if fm is not None and fm not in valid_failure_modes:
                 sj["failure_mode"] = "other"
@@ -296,7 +299,7 @@ def judge_traces(
                 judgments.append(
                     TraceJudgment(
                         trace_id=trace.trace_id,
-                        overall_passed=bool(raw.get("overall_passed", False)),
+                        overall_passed=raw["overall_passed"],
                         overall_score=raw.get("overall_score"),
                         reasoning=raw.get("reasoning", "No reasoning provided by judge."),
                         step_judgments=step_judgments,

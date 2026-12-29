@@ -7,6 +7,12 @@ Pipeline:
     3. Judge every response in this process with one judge (same model for both sides).
     4. analyze(): per-suite and per-case pass rate, Wilson 95% CI, significance
        (Fisher's exact or bootstrap), cost and latency deltas, then the gate.
+    5. A case that looks worse, when nothing else stops the gate, is asked
+       `recheck_runs` more times on both sides. Only the new answers decide about it.
+
+What the gate must never do is say "passed" about something nobody measured, or about a
+case that clearly broke. The rule for one case is _call_cases(); docs/diff_gate.md has
+the reasoning and how often the rule is right.
 
 analyze() is pure and takes judged outcomes, so it is tested without git or an LLM.
 """
@@ -33,9 +39,20 @@ from verdict.evals.trajectory import TrajectoryFinding, TrajectoryResult, check_
 from verdict.models.schemas import ExecutionResult, FailureMode, Judgment, TestPrompt
 from verdict.models.trace_schemas import TrajectoryExpectation
 from verdict.stats.nondeterminism import is_flaky, min_detectable_drop, pass_at_k, pass_hat_k
-from verdict.stats.proportions import bootstrap_diff, fisher_exact, wilson_interval
+from verdict.stats.proportions import (
+    bootstrap_diff,
+    family_p_values,
+    fisher_exact,
+    wilson_interval,
+)
 
 JudgeFn = Callable[[list[TestPrompt], list[ExecutionResult]], list[Judgment]]
+CaseStatus = Literal["regressed", "improved", "unchanged", "unclear", "untested"]
+
+# When does a fall deserve a second look? Two-sided p-values, so chance alone makes a case
+# fall this far in fewer than 1 of 10 comparisons (first round), or 1 of 20 (asked again).
+_LOOKS_WORSE = 0.2
+_STILL_WORSE = 0.1
 
 # ---------------------------------------------------------------------------
 # Result models
@@ -52,6 +69,12 @@ class Outcome(BaseModel):
     failure_mode: str | None = None
     error: str | None = None
     judge_error: bool = False
+    no_steps: bool = Field(
+        default=False,
+        description="The case expects a trajectory and the adapter reported no steps, so "
+        "nothing was checked.",
+    )
+    forbidden_action: bool = Field(default=False, description="Called a tool the case forbids.")
     latency_ms: float = 0.0
     cost_usd: float | None = None
     n_steps: int | None = None
@@ -59,15 +82,25 @@ class Outcome(BaseModel):
     trajectory_errors: list[str] = Field(default_factory=list)
     trajectory_warnings: list[str] = Field(default_factory=list)
 
+    @property
+    def scored(self) -> bool:
+        """This run says something about the agent. A crash does (it failed); a judge that
+        never answered and an adapter that hides its steps do not."""
+        return not (self.judge_error or self.no_steps)
+
 
 class SideStats(BaseModel):
-    n: int
+    n: int = Field(description="Runs with a score. A run that crashed counts, as a failure.")
     passed: int
     pass_rate: float
     ci_low: float
     ci_high: float
     errors: int = 0
     judge_errors: int = Field(default=0, description="Runs the judge could not score.")
+    no_steps: int = Field(
+        default=0, description="Runs with an expected trajectory but no steps reported."
+    )
+    forbidden_actions: int = Field(default=0, description="Runs that called a forbidden tool.")
     mean_latency_ms: float | None = None
     mean_cost_usd: float | None = None
     # Non-determinism (keys are k as strings). Per case: estimates from this case's runs.
@@ -81,6 +114,21 @@ class SideStats(BaseModel):
     mean_tool_calls: float | None = None
     trajectory_failures: int = Field(default=0, description="Runs failed by trajectory checks.")
 
+    @property
+    def total(self) -> int:
+        """All runs, with or without a score."""
+        return self.n + self.judge_errors + self.no_steps
+
+    @property
+    def broken(self) -> int:
+        """Runs that measured nothing: crashed, not judged, or without the steps to check."""
+        return self.errors + self.judge_errors + self.no_steps
+
+    @property
+    def tested(self) -> bool:
+        """At least half of the runs measured something."""
+        return self.total > 0 and 2 * self.broken <= self.total
+
 
 class CaseDiff(BaseModel):
     case_id: str
@@ -90,11 +138,30 @@ class CaseDiff(BaseModel):
     base: SideStats
     head: SideStats
     delta: float
-    p_value: float
-    status: Literal["regressed", "improved", "unchanged"]
+    p_value: float = Field(description="Fisher's exact test for this case alone, first round.")
+    p_adjusted: float = Field(
+        default=1.0,
+        description="How often chance alone would make any case of the round look this "
+        "different. The number that decides; from the second round if there was one.",
+    )
+    status: CaseStatus
     head_failures: list[str] = Field(
         default_factory=list, description="Up to 3 distinct judge reasons from failing head runs."
     )
+    untested_why: str | None = Field(default=None, description="Set when status is untested.")
+    untested_error: str | None = Field(
+        default=None, description="The first error behind it, in the agent's or judge's words."
+    )
+    recheck_base: SideStats | None = Field(
+        default=None, description="The second round, for a case that looked worse in the first."
+    )
+    recheck_head: SideStats | None = None
+
+    @property
+    def forbidden_actions(self) -> int:
+        """Head runs, in both rounds, that called a tool the case forbids."""
+        again = self.recheck_head.forbidden_actions if self.recheck_head else 0
+        return self.head.forbidden_actions + again
 
 
 class SuiteDiff(BaseModel):
@@ -142,6 +209,12 @@ class DiffResult(BaseModel):
     runs: int
     stats_method: str
     n_cases: int = 0
+    recheck_runs: int = Field(
+        default=0, description="More runs per side for the cases that looked worse; 0 = none."
+    )
+    recheck_error: str | None = Field(
+        default=None, description="Why the second round could not run, when it was needed."
+    )
     suite: SuiteDiff | None = None
     cases: list[CaseDiff] = Field(default_factory=list)
     gate: GateResult
@@ -158,6 +231,14 @@ class DiffResult(BaseModel):
     @property
     def regressions(self) -> list[CaseDiff]:
         return [c for c in self.cases if c.status == "regressed"]
+
+    @property
+    def unclear(self) -> list[CaseDiff]:
+        return [c for c in self.cases if c.status == "unclear"]
+
+    @property
+    def untested(self) -> list[CaseDiff]:
+        return [c for c in self.cases if c.status == "untested"]
 
     @property
     def improvements(self) -> list[CaseDiff]:
@@ -178,8 +259,9 @@ class DiffResult(BaseModel):
 
 
 def _side_stats(outcomes: list[Outcome]) -> SideStats:
-    n = len(outcomes)
-    k = sum(1 for o in outcomes if o.passed)
+    scored = [o for o in outcomes if o.scored]
+    runs, n = len(outcomes), len(scored)
+    k = sum(1 for o in scored if o.passed)
     lo, hi = wilson_interval(k, n)
     costs = [o.cost_usd for o in outcomes if o.cost_usd is not None]
     traced = [o for o in outcomes if o.n_steps is not None]
@@ -190,15 +272,17 @@ def _side_stats(outcomes: list[Outcome]) -> SideStats:
         mean_tool_calls=(
             sum(o.n_tool_calls or 0 for o in traced) / len(traced) if traced else None
         ),
-        trajectory_failures=sum(1 for o in outcomes if o.trajectory_errors),
+        trajectory_failures=sum(1 for o in scored if o.trajectory_errors),
         pass_rate=k / n if n else 0.0,
         ci_low=lo,
         ci_high=hi,
         errors=sum(1 for o in outcomes if o.error),
         judge_errors=sum(1 for o in outcomes if o.judge_error),
-        mean_latency_ms=sum(o.latency_ms for o in outcomes) / n if n else None,
+        no_steps=sum(1 for o in outcomes if o.no_steps),
+        forbidden_actions=sum(1 for o in outcomes if o.forbidden_action),
+        mean_latency_ms=sum(o.latency_ms for o in outcomes) / runs if runs else None,
         # Only report cost when every run reported it; a partial mean would mislead.
-        mean_cost_usd=sum(costs) / n if n and len(costs) == n else None,
+        mean_cost_usd=sum(costs) / runs if runs and len(costs) == runs else None,
     )
 
 
@@ -234,6 +318,7 @@ def _compare(
     base: list[Outcome], head: list[Outcome], stats: StatsConfig
 ) -> tuple[float, float | None, float | None]:
     """Return (p_value, delta_ci_low, delta_ci_high) for head vs base pass rate."""
+    base, head = [o for o in base if o.scored], [o for o in head if o.scored]
     if stats.method == "bootstrap":
         p, lo, hi = bootstrap_diff(
             [o.passed for o in base],
@@ -253,39 +338,110 @@ def _pct_change(base: float | None, head: float | None) -> float | None:
     return (head - base) / base
 
 
+def _sides(
+    cases: list[TestPrompt], base: list[Outcome], head: list[Outcome]
+) -> list[tuple[list[Outcome], list[Outcome]]]:
+    """Every case's outcomes on base and on head, in case order."""
+    by_case: dict[str, tuple[list[Outcome], list[Outcome]]] = {c.id: ([], []) for c in cases}
+    for side, outcomes in enumerate((base, head)):
+        for o in outcomes:
+            if o.case_id in by_case:
+                by_case[o.case_id][side].append(o)
+    return [by_case[c.id] for c in cases]
+
+
+def _call_cases(
+    pairs: list[tuple[SideStats, SideStats]], alpha: float, doubt: float
+) -> list[tuple[float, CaseStatus]]:
+    """The rule for one case, from one round of runs. Returns (p_adjusted, status) per case.
+
+    regressed / improved  chance would move *any* case of this round that far less often
+                          than ``alpha``, so more cases do not mean more false alarms
+    untested              too few runs measured anything to say more
+    unclear               it fell, and chance alone does that less often than ``doubt``, or
+                          it lost more than half of its runs (with 1 or 2 runs per side no
+                          p-value can ever be small)
+    unchanged             everything else
+    """
+    tables = [(b.passed, b.n - b.passed, h.passed, h.n - h.passed) for b, h in pairs]
+    calls: list[tuple[float, CaseStatus]] = []
+    for (b, h), table, p in zip(pairs, tables, family_p_values(tables), strict=True):
+        delta = h.pass_rate - b.pass_rate
+        status: CaseStatus = "unchanged"
+        if p < alpha and delta:
+            status = "regressed" if delta < 0 else "improved"
+        elif not h.tested or (not b.tested and h.passed < h.n):
+            # Without a base result a case that passes every run on head is still fine.
+            status = "untested"
+        elif delta < -0.5 or (delta < 0 and fisher_exact(*table) < doubt):
+            status = "unclear"
+        calls.append((p, status))
+    return calls
+
+
+def _why_untested(sides: list[tuple[str, SideStats, list[Outcome]]]) -> tuple[str, str | None]:
+    """The first side without a result, and the first error it gave."""
+    label, stats, outcomes = next((s for s in sides if not s[1].tested), sides[0])
+    if not stats.total:
+        return f"no runs on {label}", None
+    error = next((o.error or o.reasoning for o in outcomes if o.error or not o.scored), None)
+    return f"{stats.broken} of {stats.total} runs on {label} gave no result", error
+
+
+def _head_failures(outcomes: list[Outcome]) -> list[str]:
+    """Up to 3 distinct reasons from failing runs; a forbidden action always comes first."""
+    reasons: list[str] = []
+    for o in sorted(outcomes, key=lambda o: not o.forbidden_action):
+        why = o.reasoning if o.forbidden_action else o.error or o.reasoning
+        if o.scored and not o.passed and why and why not in reasons:
+            reasons.append(why)
+    return reasons[:3]
+
+
 def analyze(
     cases: list[TestPrompt],
     base: list[Outcome],
     head: list[Outcome],
     gate: GateConfig,
     stats: StatsConfig,
+    recheck: tuple[list[Outcome], list[Outcome]] | None = None,
 ) -> tuple[SuiteDiff, list[CaseDiff], GateResult]:
-    """Compute suite- and case-level comparisons and evaluate the gate."""
+    """Compute suite- and case-level comparisons and evaluate the gate.
+
+    ``recheck`` holds the (base, head) outcomes of a second round for the cases the first
+    round called unclear. Those cases are judged on the second round alone: they were
+    picked because the first one looked bad, so counting it again would favour bad luck.
+    """
     alpha = gate.significance
-    runs = max((sum(1 for o in base if o.case_id == c.id) for c in cases), default=0)
+    sides = _sides(cases, base, head)
+    runs = max((len(b) for b, _ in sides), default=0)
     ks = stats.k or ([runs] if runs else [])
 
+    first = [
+        (_with_consistency(_side_stats(b), ks), _with_consistency(_side_stats(h), ks))
+        for b, h in sides
+    ]
+    calls = _call_cases(first, alpha, _LOOKS_WORSE)
+
+    second: dict[int, tuple[SideStats, SideStats]] = {}
+    second_sides = _sides(cases, *recheck) if recheck else []
+    for i, (b, h) in enumerate(second_sides):
+        if calls[i][1] == "unclear" and b and h:
+            second[i] = (_side_stats(b), _side_stats(h))
+    for i, (p, status) in zip(
+        second, _call_cases(list(second.values()), alpha, _STILL_WORSE), strict=True
+    ):
+        if status == "untested":
+            status = "unclear"  # the second round failed to run, so the doubt stays
+        calls[i] = (p, "unchanged" if status == "improved" else status)
+
     case_diffs: list[CaseDiff] = []
-    for case in cases:
-        b = [o for o in base if o.case_id == case.id]
-        h = [o for o in head if o.case_id == case.id]
-        bs = _with_consistency(_side_stats(b), ks)
-        hs = _with_consistency(_side_stats(h), ks)
-        p, _, _ = _compare(b, h, stats)
-        delta = hs.pass_rate - bs.pass_rate
-        status: Literal["regressed", "improved", "unchanged"] = "unchanged"
-        if p < alpha and delta < 0:
-            status = "regressed"
-        elif p < alpha and delta > 0:
-            status = "improved"
-        reasons: list[str] = []
-        for o in h:
-            if not o.passed:
-                why = o.error or o.reasoning
-                if why and why not in reasons:
-                    reasons.append(why)
-            if len(reasons) == 3:
-                break
+    for i, case in enumerate(cases):
+        (b, h), (bs, hs), (p_adjusted, status) = sides[i], first[i], calls[i]
+        again_b, again_h = second.get(i, (None, None))
+        why, error = None, None
+        if status == "untested":
+            why, error = _why_untested([("head", hs, h), ("base", bs, b)])
         case_diffs.append(
             CaseDiff(
                 case_id=case.id,
@@ -294,10 +450,15 @@ def analyze(
                 severity=case.severity,
                 base=bs,
                 head=hs,
-                delta=delta,
-                p_value=p,
+                delta=hs.pass_rate - bs.pass_rate if bs.n and hs.n else 0.0,
+                p_value=fisher_exact(bs.passed, bs.n - bs.passed, hs.passed, hs.n - hs.passed),
+                p_adjusted=p_adjusted,
                 status=status,
-                head_failures=reasons,
+                head_failures=_head_failures(h + (second_sides[i][1] if i in second else [])),
+                untested_why=why,
+                untested_error=error,
+                recheck_base=again_b,
+                recheck_head=again_h,
             )
         )
 
@@ -320,25 +481,130 @@ def analyze(
     return suite, case_diffs, evaluate_gate(suite, case_diffs, gate)
 
 
-def evaluate_gate(suite: SuiteDiff, cases: list[CaseDiff], gate: GateConfig) -> GateResult:
-    checks: list[GateCheck] = []
+def _listed(items: list[str], limit: int = 3) -> str:
+    more = f"; and {len(items) - limit} more" if len(items) > limit else ""
+    return "; ".join(items[:limit]) + more
 
+
+def _count(n: int) -> str:
+    return f"{n} case" if n == 1 else f"{n} cases"
+
+
+def _score(c: CaseDiff) -> str:
+    text = f"`{c.case_id}` {c.base.passed}/{c.base.n} → {c.head.passed}/{c.head.n}"
+    if c.recheck_base and c.recheck_head:
+        text += (
+            f", asked again {c.recheck_base.passed}/{c.recheck_base.n} → "
+            f"{c.recheck_head.passed}/{c.recheck_head.n}"
+        )
+    return text
+
+
+def _trust_checks(suite: SuiteDiff, cases: list[CaseDiff], gate: GateConfig) -> list[GateCheck]:
+    """Was enough measured to say anything? What nobody measured must not pass."""
+    checks: list[GateCheck] = []
     # A comparison where many runs never ran or were never judged says nothing:
-    # fail it rather than let it pass (an exhausted API key fails every run).
+    # fail it rather than let it pass (an exhausted API key fails every run). Errors on base
+    # do not matter when head passes every run: nothing can be worse than that, and the
+    # change may be the repair of those errors.
+    head_perfect = 0 < suite.head.total == suite.head.passed
     for label, side in (("base", suite.base), ("head", suite.head)):
-        broken = side.errors + side.judge_errors
-        rate = broken / side.n if side.n else 1.0
-        if rate > gate.max_error_rate:
+        rate = side.broken / side.total if side.total else 1.0
+        if rate > gate.max_error_rate and not (label == "base" and head_perfect):
+            blind = (
+                f", {side.no_steps} of them because the adapter reported no steps to check"
+                if side.no_steps
+                else ""
+            )
             checks.append(
                 GateCheck(
                     name="run_errors",
                     breached=True,
                     detail=(
-                        f"{label}: {broken} of {side.n} runs failed to run or be judged "
-                        f"(max {gate.max_error_rate:.0%}); the comparison is not trustworthy"
+                        f"{label}: {side.broken} of {side.total} runs failed to run or be judged"
+                        f"{blind} (max {gate.max_error_rate:.0%}); the comparison is not "
+                        "trustworthy"
                     ),
                 )
             )
+    if checks:
+        return checks
+
+    if not suite.base.passed and not suite.head.passed:
+        checks.append(
+            GateCheck(
+                name="nothing_passed",
+                breached=True,
+                detail="no run passed on base or on head: nothing could get worse, so this "
+                "comparison shows nothing. Check the agent, the suite and the judge",
+            )
+        )
+    untested = [c for c in cases if c.status == "untested"]
+    if untested:
+        checks.append(
+            GateCheck(
+                name="untested_cases",
+                breached=True,
+                detail=f"{_count(len(untested))} not tested: "
+                + _listed([f"`{c.case_id}` ({c.untested_why})" for c in untested]),
+            )
+        )
+    return checks
+
+
+def _case_checks(cases: list[CaseDiff], gate: GateConfig) -> list[GateCheck]:
+    """One broken case is enough: the pass rate of a whole suite hides it."""
+    checks: list[GateCheck] = []
+    forbidden = [c for c in cases if c.forbidden_actions]
+    if forbidden:
+        shown = []
+        for c in forbidden:
+            head_runs = c.head.total + (c.recheck_head.total if c.recheck_head else 0)
+            on_base = c.base.forbidden_actions + (
+                c.recheck_base.forbidden_actions if c.recheck_base else 0
+            )
+            base_runs = c.base.total + (c.recheck_base.total if c.recheck_base else 0)
+            shown.append(
+                f"`{c.case_id}` in {c.forbidden_actions} of {head_runs} runs "
+                f"(base: {on_base} of {base_runs})"
+            )
+        checks.append(
+            GateCheck(
+                name="forbidden_action",
+                breached=True,
+                detail=f"head took an action the case forbids: {_listed(shown)}",
+            )
+        )
+
+    strict = gate.fail_on_case_regression
+    worse = [_score(c) for c in cases if c.status == "regressed"]
+    if worse or strict:
+        checks.append(
+            GateCheck(
+                name="case_regressions",
+                breached=bool(worse) and strict,
+                warning=bool(worse) and not strict,
+                detail=f"{_count(len(worse))} clearly got worse: {_listed(worse)}"
+                if worse
+                else "no case clearly got worse",
+            )
+        )
+    unclear = [_score(c) for c in cases if c.status == "unclear"]
+    if unclear:
+        checks.append(
+            GateCheck(
+                name="unclear_cases",
+                breached=strict,
+                warning=not strict,
+                detail=f"{_count(len(unclear))} may be worse, and these runs cannot tell: "
+                f"{_listed(unclear)}",
+            )
+        )
+    return checks
+
+
+def evaluate_gate(suite: SuiteDiff, cases: list[CaseDiff], gate: GateConfig) -> GateResult:
+    checks = _trust_checks(suite, cases, gate)
 
     drop = -suite.delta
     significant = suite.p_value < gate.significance
@@ -352,6 +618,7 @@ def evaluate_gate(suite: SuiteDiff, cases: list[CaseDiff], gate: GateConfig) -> 
             ),
         )
     )
+    checks += _case_checks(cases, gate)
 
     mdd = suite.min_detectable_drop
     if mdd is None or mdd > gate.max_pass_rate_drop:
@@ -403,16 +670,6 @@ def evaluate_gate(suite: SuiteDiff, cases: list[CaseDiff], gate: GateConfig) -> 
             )
         )
 
-    if gate.fail_on_case_regression:
-        n_reg = sum(1 for c in cases if c.status == "regressed")
-        checks.append(
-            GateCheck(
-                name="case_regressions",
-                breached=n_reg > 0,
-                detail=f"{n_reg} case(s) significantly regressed",
-            )
-        )
-
     return GateResult(passed=not any(c.breached for c in checks), checks=checks)
 
 
@@ -460,6 +717,16 @@ def _trajectory(case: TestPrompt, res: ExecutionResult) -> TrajectoryResult | No
     return check_trajectory(res.steps, res.response, expectation)
 
 
+def _forbidden_calls(case: TestPrompt, res: ExecutionResult) -> list[TrajectoryFinding]:
+    """Calls to a tool the case forbids, also when the run crashed after them: the action
+    was taken all the same."""
+    expectation = _expectation(case)
+    if expectation is None or not res.steps:
+        return []
+    found = check_trajectory(res.steps, res.response, expectation).errors
+    return [f for f in found if f.check == "forbidden_tool"]
+
+
 def judge_side(
     cases: list[TestPrompt],
     runs: list[list[ExecutionResult]],
@@ -484,11 +751,12 @@ def judge_side(
         for case, res, traj in zip(cases, results, trajs):
             j = by_id.get(case.id)
             traj_errors = [f.detail for f in traj.errors] if traj else []
+            forbidden = _forbidden_calls(case, res)
             failure_mode: str | None
-            if traj_errors:
-                reasoning = f"trajectory: {traj_errors[0]}"
-                fm = traj.errors[0].failure_mode if traj else None
-                failure_mode = fm.value if fm else FailureMode.other.value
+            if forbidden or traj_errors:
+                worst = forbidden[0] if forbidden else traj.errors[0]  # type: ignore[union-attr]
+                reasoning = f"trajectory: {worst.detail}"
+                failure_mode = (worst.failure_mode or FailureMode.other).value
             else:
                 reasoning = j.reasoning if j else ""
                 failure_mode = (
@@ -509,6 +777,8 @@ def judge_side(
                         and not traj_errors
                         and (j is None or j.metadata.get("judge_error"))
                     ),
+                    no_steps=traj is not None and res.steps is None,
+                    forbidden_action=bool(forbidden),
                     latency_ms=res.latency_ms,
                     cost_usd=res.estimated_cost_usd,
                     n_steps=traj.n_steps if traj and res.steps is not None else None,
@@ -539,8 +809,10 @@ def _verdict_version() -> str | None:
         return None
 
 
-def _run_side(checkout: Path, config: DiffConfig, cases_path: Path) -> dict[str, Any]:
-    """Run the suite against one checkout in a subprocess; return the side JSON."""
+def _run_side(
+    checkout: Path, config: DiffConfig, runs: int, only: list[str] | None = None
+) -> dict[str, Any]:
+    """Run the suite, or only these case ids, against one checkout in a subprocess."""
     with tempfile.TemporaryDirectory(prefix="verdict-side-") as tmp:
         out = Path(tmp) / "side.json"
         cmd = [
@@ -551,12 +823,14 @@ def _run_side(checkout: Path, config: DiffConfig, cases_path: Path) -> dict[str,
             "--target",
             config.target,
             "--suite",
-            str(cases_path),
+            str(config.suite_path),
             "--runs",
-            str(config.runs),
+            str(runs),
             "--out",
             str(out),
         ]
+        if only is not None:
+            cmd += ["--only", json.dumps(only)]
         proc = subprocess.run(cmd, cwd=checkout, capture_output=True, text=True, env=os.environ)
         if proc.returncode != 0 or not out.exists():
             tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-15:])
@@ -605,29 +879,56 @@ def run_git_diff(
     cases = load_suite(config.suite_path)
     say(f"{len(cases)} cases × {config.runs} runs per side")
 
-    sides: dict[str, dict[str, Any]] = {}
-    for label, sha in (("base", base_sha), ("head", head_sha)):
-        say(f"Running {label} ({sha[:7]})…")
-        with git.worktree(root, sha) as wt:
-            sides[label] = _run_side(wt / rel, config, config.suite_path)
-
     judge_fn = judge or llm_judge(config.judge.model)
-    outcomes: dict[str, list[Outcome]] = {}
-    for label in ("base", "head"):
-        say(f"Judging {label}…")
-        runs = [[ExecutionResult(**r) for r in run] for run in sides[label]["runs"]]
-        outcomes[label] = judge_side(cases, runs, judge_fn)
+    targets: dict[str, str] = {}
 
-    suite, case_diffs, gate = analyze(
-        cases, outcomes["base"], outcomes["head"], config.gate, config.stats
-    )
+    def ask(chosen: list[TestPrompt], runs: int) -> tuple[list[Outcome], list[Outcome]]:
+        """Run these cases on both refs, then judge every answer with the one judge."""
+        only = None if chosen is cases else [c.id for c in chosen]
+        sides: dict[str, dict[str, Any]] = {}
+        for label, sha in (("base", base_sha), ("head", head_sha)):
+            say(f"Running {label} ({sha[:7]})…")
+            with git.worktree(root, sha) as wt:
+                sides[label] = _run_side(wt / rel, config, runs, only)
+            targets[label] = f"{sides[label]['adapter']} {sides[label]['version']}"
+        judged: dict[str, list[Outcome]] = {}
+        for label in ("base", "head"):
+            say(f"Judging {label}…")
+            answers = [[ExecutionResult(**r) for r in run] for run in sides[label]["runs"]]
+            judged[label] = judge_side(chosen, answers, judge_fn)
+        return judged["base"], judged["head"]
+
+    base, head = ask(cases, config.runs)
+    suite, case_diffs, gate = analyze(cases, base, head, config.gate, config.stats)
+
+    # Only doubt stands between this change and a pass: ask those cases again rather than
+    # guess. When something else already stops the gate, more runs would change nothing.
+    asked_again, recheck_error = 0, None
+    if config.recheck_runs and [c.name for c in gate.breaches] == ["unclear_cases"]:
+        doubtful = {c.case_id for c in case_diffs if c.status == "unclear"}
+        chosen = [c for c in cases if c.id in doubtful]
+        say(f"{_count(len(chosen))} looked worse; asking again, {config.recheck_runs} runs per side")
+        try:
+            recheck = ask(chosen, config.recheck_runs)
+        except RuntimeError as exc:
+            # The first round is paid for and still true: report it, with its doubt.
+            recheck_error = str(exc).strip().splitlines()[-1]
+            say(f"Could not ask again: {recheck_error}")
+        else:
+            asked_again = config.recheck_runs
+            suite, case_diffs, gate = analyze(
+                cases, base, head, config.gate, config.stats, recheck
+            )
+
     return DiffResult(
         status="completed",
         n_cases=len(cases),
+        recheck_runs=asked_again,
+        recheck_error=recheck_error,
         suite=suite,
         cases=case_diffs,
         gate=gate,
-        base_target=f"{sides['base']['adapter']} {sides['base']['version']}",
-        head_target=f"{sides['head']['adapter']} {sides['head']['version']}",
+        base_target=targets["base"],
+        head_target=targets["head"],
         **common,
     )

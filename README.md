@@ -77,11 +77,12 @@ watch: ["prompts/**", "skills/**", "tools/*.json"]
 suite: evals/core.jsonl
 runs: 10
 judge: { model: claude-sonnet-5-5 }
-gate:
-  max_pass_rate_drop: 0.05   # fail if pass rate drops > 5 pts …
+gate:                        # fails when one case clearly got worse, and also …
+  max_pass_rate_drop: 0.05   # … when the whole suite's pass rate drops > 5 pts …
   significance: 0.05         # … and the drop is significant (p < 0.05)
   cost_increase_max: 0.20    # fail if mean cost per run rises > 20%
-# optional: gate.latency_increase_max, gate.fail_on_case_regression,
+# optional: recheck_runs (50), gate.fail_on_case_regression (true),
+#           gate.latency_increase_max,
 #           stats: { method: fisher | bootstrap, bootstrap_iterations, seed,
 #                    k: [1, 5, 10], power: 0.8 }
 ```
@@ -100,19 +101,25 @@ How it works:
 3. Judges every response with the same judge, then reports per-suite and per-case
    pass rate with a Wilson 95% CI, a significance test (Fisher's exact by default,
    bootstrap optional), and cost and latency deltas.
-4. Reports non-determinism from the same runs: per-case and suite **pass@k** (passes
+4. Decides **case by case**, because the pass rate of a whole suite hides one broken
+   case. A case that clearly got worse fails the gate. A case that only looks worse is
+   asked again, `recheck_runs` more times on both refs, and the new answers decide. A case
+   without a result is **not tested**, which is not a pass. One call to a forbidden tool
+   fails the gate. The rule and how often it is right: [docs/diff_gate.md](docs/diff_gate.md).
+5. Reports non-determinism from the same runs: per-case and suite **pass@k** (passes
    at least once in k tries: can the agent do it?) and **pass^k** (passes all k tries:
    does it do it reliably?), and flags **flaky** cases that both passed and failed.
    k defaults to `runs`; set `stats.k` for others.
-5. Checks **trajectories** when your adapter reports its steps
+6. Checks **trajectories** when your adapter reports its steps
    (`self.make_result(prompt_id, text, steps=[TraceStep(...), ...])`): a case can
    carry `expected_trajectory` (see `verdict trajectory` below), and degradation checks
    always run. A trajectory failure fails that run without a judge call, so a tool
-   change the text judge can't see still fails the gate. Steps and tool calls per run
-   are compared too (`gate.steps_increase_max`).
-6. Warns (without failing) when the suite is **underpowered**: when `runs × cases`
+   change the text judge can't see still fails the gate. A call to a forbidden tool fails
+   the gate even once. Steps and tool calls per run are compared too
+   (`gate.steps_increase_max`).
+7. Warns (without failing) when the suite is **underpowered**: when `runs × cases`
    can't reliably detect a drop as small as `max_pass_rate_drop`.
-7. Writes `verdict-diff.md` (a PR comment: verdict, regressions, failing cases,
+8. Writes `verdict-diff.md` (a PR comment: verdict, regressions, failing cases,
    summary) and `verdict-diff.json`, and exits **2** if the gate is breached.
 
 | Flag | Default | Description |
@@ -283,8 +290,9 @@ output:                               # with the skill loaded, is the answer rig
 
 Every case runs `--runs` times. A skill regresses when its pass rate drops by more than
 `--max-drop` or significantly (Fisher's exact), or when a case that passed every baseline
-run now fails most runs (one-off failures are flagged as *newly flaky*, advisory). Each
-run stores a fingerprint (model, judge model, Verdict version, SKILL.md hashes), so the
+run now fails most runs (one-off failures are flagged as *newly flaky*, advisory). A case
+whose calls failed or were not judged is *not tested*: that also exits **2**, and no
+baseline is written from such a run. Each run stores a fingerprint (model, judge model, Verdict version, SKILL.md hashes), so the
 report says what changed. Trigger checks simulate skill selection with a catalog prompt:
 a proxy for runtime loading, not the runtime itself. Run it on skill edits, model
 changes and on a weekly schedule. Example: [examples/skills](examples/skills).
@@ -466,8 +474,8 @@ Then one of three conclusions, from a rule you can read and disagree with:
 
 | Verdict | When |
 |---|---|
-| ❌ **Do not move** | A regression on a case at `--block-on-severity` or above, **or** a drop of at least `--max-pass-rate-drop` that is significant at `--significance` |
-| ⚠️ **Move with caveats** | Anything else worth naming: a lesser regression, a big drop this suite cannot prove, a case that became flaky, too few cases to detect the drop the rule allows, or runs that errored |
+| ❌ **Do not move** | A regression on a case at `--block-on-severity` or above, **or** a drop of at least `--max-pass-rate-drop` that is significant at `--significance`, **or** nothing to go on: most cases were not tested, or none passed on either model |
+| ⚠️ **Move with caveats** | Anything else worth naming: a lesser regression, a big drop this suite cannot prove, a case that became flaky or was not tested, too few cases to detect the drop the rule allows, or runs that errored |
 | ✅ **Safe to move** | No regression and nothing to name |
 
 Exit code is **2** for "do not move", 0 otherwise. The reasoning behind each

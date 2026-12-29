@@ -6,6 +6,7 @@ Example::
     watch: ["prompts/**", "skills/**", "tools/*.json"]
     suite: evals/core.jsonl
     runs: 10
+    recheck_runs: 50
     judge: { model: claude-sonnet-5-5, calibration: evals/human_labels.jsonl, min_kappa: 0.7 }
     gate:
       max_pass_rate_drop: 0.05
@@ -53,7 +54,11 @@ class GateConfig(BaseModel):
     steps_increase_max: float | None = Field(
         default=None, ge=0.0, description="Max rise in mean trajectory steps per run."
     )
-    fail_on_case_regression: bool = False
+    fail_on_case_regression: bool = Field(
+        default=True,
+        description="Fail when one case clearly got worse, or may have and more runs could "
+        "not tell. False: only the pass rate of the whole suite counts.",
+    )
 
 
 class StatsConfig(BaseModel):
@@ -83,6 +88,12 @@ class DiffConfig(BaseModel):
     suite: str
     watch: list[str] = Field(default_factory=list, description="Empty = always run.")
     runs: int = Field(default=10, ge=1, le=1000)
+    recheck_runs: int = Field(
+        default=50,
+        ge=0,
+        le=1000,
+        description="A case that looks worse is asked again, this many runs per side. 0 = never.",
+    )
     judge: JudgeConfig = Field(default_factory=JudgeConfig)
     gate: GateConfig = Field(default_factory=GateConfig)
     stats: StatsConfig = Field(default_factory=StatsConfig)

@@ -189,6 +189,7 @@ def test_json_report_round_trips_and_lists_the_case_groups():
     assert data["summary"] == {
         "decision": "do_not_move",
         "regressions": ["worse"],
+        "untested": [],
         "improvements": ["better"],
         "flaky": ["wobbly"],
         "unchanged": 1,

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -123,11 +124,17 @@ def test_example_suite_loads():
 
 
 def test_parse_skill_choice():
-    names = {"a", "b"}
-    assert _parse_skill_choice('{"skill": "a"}', names) == "a"
-    assert _parse_skill_choice('sure: {"skill": null}', names) is None
-    assert _parse_skill_choice('{"skill": "zzz"}', names) is None
-    assert _parse_skill_choice("no json", names) is None
+    assert _parse_skill_choice('{"skill": "a"}') == "a"
+    assert _parse_skill_choice('sure: {"skill": null}') is None
+    assert _parse_skill_choice('{"skill": "none"}') is None
+    # A skill that does not exist is a wrong answer, not "no skill applies".
+    assert _parse_skill_choice('{"skill": "zzz"}') == "zzz"
+
+
+@pytest.mark.parametrize("text", ["", "no json", "{broken}", '{"name": "a"}'])
+def test_an_unreadable_router_answer_is_not_no_skill(text):
+    with pytest.raises(ValueError, match="unreadable router answer"):
+        _parse_skill_choice(text)
 
 
 # ---------------------------------------------------------------- running
@@ -313,7 +320,7 @@ def test_a_skill_that_vanished_from_the_run_fails_the_gate():
     )
 
 
-def test_a_judgment_that_never_comes_back_is_a_failed_run():
+def test_a_judgment_that_never_comes_back_is_no_result():
     skill = skills_mod.Skill(name="s", description="d", body="b", sha="x")
     suite = skills_mod.SkillSuite(
         skill="s",
@@ -331,7 +338,8 @@ def test_a_judgment_that_never_comes_back_is_a_failed_run():
         runs=3,
     )
     result = report.skills[0]
-    assert result.n == 6 and result.passed == 0
+    assert result.n == 0 and result.passed == 0
+    assert skills_mod.compare(report, report).untested == ["s/o1", "s/o2"]
     assert all(r.detail == "error: no judgment returned" for c in result.cases for r in c.runs)
 
 
@@ -369,3 +377,132 @@ def test_model_calls_send_no_sampling_parameters():
     source = inspect.getsource(skills_mod.llm_router) + inspect.getsource(skills_mod.llm_responder)
     assert "temperature" not in source and "message_text(" in source
     assert skills_mod.MAX_TOKENS >= 16000
+
+
+# ---- an outage must not look like "no regressions" ----
+
+
+def _down(*_):
+    raise RuntimeError("503 overloaded")
+
+
+def _unjudged(prompts, results):
+    return [
+        Judgment(prompt_id=r.prompt_id, passed=False, judge_model="fake",
+                 reasoning="Judge failed: 503 overloaded", metadata={"judge_error": True})
+        for r in results
+    ]
+
+
+@pytest.mark.parametrize(
+    "broken,cases",
+    [({"router": _down, "responder": _down}, ["t-load", "t-none", "o-name"]),
+     ({"router": _down}, ["t-load", "t-none"]),
+     ({"responder": _down}, ["o-name"]),
+     ({"judge": _unjudged}, ["o-name"])],
+    ids=["everything", "router", "responder", "judge"],
+)
+def test_cases_without_a_result_stop_the_gate_now_and_as_a_baseline(workspace, broken, cases):
+    outage = _run(workspace, runs=3, **broken)
+    for baseline in (None, outage, _run(workspace, runs=3)):
+        result = compare(outage, baseline)
+        assert not result.passed and result.skills[0].status == "untested"
+        assert result.skills[0].untested == cases and not result.regressions
+        md = render_skills_markdown(result)
+        assert f"⚠️ Skills: {len(cases)} case(s) not tested" in md and "503 overloaded" in md
+
+
+def test_one_failed_call_neither_fails_a_case_nor_hides_it(workspace):
+    calls = iter([_down] + [echo_responder] * 100)
+    head = _run(workspace, runs=3, responder=lambda s, p: next(calls)(s, p))
+    case = next(c for c in head.skills[0].cases if c.id == "o-name")
+    assert (case.passed, case.n, len(case.runs)) == (2, 2, 3)
+    assert compare(head, _run(workspace, runs=3)).passed
+
+
+def _mixed(always: int, never: int, slips: int | None = None, lost: str = ""):
+    """Cases a (passes) and b (never passes), maybe c; `lost` names cases with a failed call."""
+    counts = {"a": always, "b": never} | ({} if slips is None else {"c": slips})
+    cases = [_case(i, n) for i, n in counts.items()]
+    for c in cases:
+        if c.id in lost:
+            c.runs[-1] = skills_mod._no_result(2, "529 overloaded")
+    return _report({"s": cases})
+
+
+def test_one_failed_call_does_not_shift_the_pass_rate():
+    result = compare(_mixed(3, 0, lost="a"), _mixed(3, 0))
+    assert result.passed and result.skills[0].delta == 0
+
+
+def test_a_failed_call_elsewhere_does_not_hide_a_case_that_slipped():
+    slipped = compare(_mixed(3, 0, slips=2), _mixed(3, 0, slips=3))
+    also_lost = compare(_mixed(3, 0, slips=2, lost="b"), _mixed(3, 0, slips=3))
+    assert not slipped.passed and not also_lost.passed
+    assert slipped.skills[0].delta == pytest.approx(also_lost.skills[0].delta)
+
+
+def test_a_case_without_a_result_is_not_called_a_regression():
+    head = _mixed(3, 0)
+    head.skills[0].cases[0].runs = [skills_mod._no_result(i, "503") for i in range(3)]
+    result = compare(head, _mixed(3, 0))
+    assert not result.passed and not result.regressions and result.untested == ["s/a"]
+    assert "⚠️ Skills: 1 case(s) not tested" in render_skills_markdown(result)
+
+
+def test_cli_names_what_stopped_it(workspace, monkeypatch):
+    import verdict.ci.diff as diff_mod
+    from verdict.cli import main
+
+    monkeypatch.setattr(skills_mod, "llm_router", lambda model: keyword_router)
+    monkeypatch.setattr(skills_mod, "llm_responder", lambda model: echo_responder)
+    monkeypatch.setattr(diff_mod, "llm_judge", lambda model: GOOD_JUDGE)
+    monkeypatch.chdir(workspace)
+    assert CliRunner().invoke(main, ["skills", "--tests", "tests"]).exit_code == 0
+    monkeypatch.setattr(skills_mod, "llm_responder", lambda model: _down)
+    out = CliRunner().invoke(main, ["skills", "--tests", "tests"])
+    assert out.exit_code == 2 and "✗ 1 case(s) not tested" in out.output
+    assert "regressed" not in out.output
+
+
+def test_when_no_run_passes_now_or_before_nothing_was_compared(workspace):
+    def never(prompts, results):
+        return judge_by(lambda r: False)(prompts, results)
+
+    failing = _run(workspace, router=lambda s, p: "notes", judge=never)
+    result = compare(failing, failing)
+    assert result.nothing_passed and not result.passed and not result.untested
+    assert "nothing was compared" in render_skills_markdown(result)
+    assert compare(_run(workspace), failing).passed  # a repair gets through
+
+
+def test_a_deleted_skill_whose_suite_remains_is_not_tested(tmp_path):
+    _write_skill(tmp_path, "other", "x")
+    _write_suite(tmp_path, "ghost", "output:\n  - {id: o, prompt: p, expected_behavior: e}\n")
+    result = compare(_run(tmp_path), None)
+    assert result.untested == ["ghost/o"]
+    assert "skill not found" in render_skills_markdown(result)
+
+
+@pytest.mark.parametrize("args", [[], ["--update-baseline"]])
+def test_cli_writes_no_baseline_from_an_outage(workspace, monkeypatch, args):
+    import verdict.ci.diff as diff_mod
+    from verdict.cli import main
+
+    monkeypatch.setattr(skills_mod, "llm_router", lambda model: keyword_router)
+    monkeypatch.setattr(skills_mod, "llm_responder", lambda model: _down)
+    monkeypatch.setattr(diff_mod, "llm_judge", lambda model: GOOD_JUDGE)
+    monkeypatch.chdir(workspace)
+    out = CliRunner().invoke(main, ["skills", "--tests", "tests", *args])
+    assert out.exit_code == 2, out.output
+    assert "not tested: redact/o-name" in out.output and "Baseline not written" in out.output
+    assert not (workspace / "verdict-skills-baseline.json").exists()
+
+
+def test_a_baseline_written_by_an_older_version_still_loads(tmp_path):
+    old = _report({"s": [_case("a", 3)]}).model_dump(mode="json")
+    for run in old["skills"][0]["cases"][0]["runs"]:
+        del run["tested"]
+    path = tmp_path / "base.json"
+    path.write_text(json.dumps(old))
+    assert skills_mod.compare(_report({"s": [_case("a", 3)]}), load_baseline(path)).passed

@@ -67,8 +67,11 @@ samples, that the behaviour is gone.
 ```
 do_not_move        if  a regression on a case at severity >= block_on_severity
                    or  (delta <= -max_pass_rate_drop and p < significance)
+                   or  more than half of the cases were not tested
+                   or  no case passed on either model
 
 move_with_caveats  if  any other regression
+                   or  any case was not tested
                    or  delta <= -max_pass_rate_drop but p >= significance
                    or  a case stable on the old model is flaky on the new one
                    or  min_detectable_drop is None or > max_pass_rate_drop
@@ -142,6 +145,25 @@ cases would be needed.
 The same default as `verdict diff`'s `gate.max_error_rate`. More than 5% of a
 side's runs erroring or going unjudged (an exhausted key, a flaky endpoint, a
 judge that never answered) makes the comparison weaker than its numbers look.
+
+### A case that was not tested is never "unchanged"
+
+A case whose runs crashed on both models scores 0 on both, and 0 minus 0 is no
+drop. Read that way, an expired key looks like a perfect migration. So a case is
+**not tested** when more than half of its trials crashed, were not judged, or
+reported no steps although the case checks them, on either model. Each one is named
+with its first error and is a caveat; when more than half of the suite is not tested,
+or no case passed on either model, the report has nothing to go on and says *do not
+move*.
+
+Such cases are left out of the pass rates and of the significance test, on both
+sides. Counted as failures of the old model, they would hide a real drop: ten cases
+that nobody judged there would cancel out ten that the new model now fails.
+
+One exception: a case that passed on the old model and crashes on the new one.
+Crashing is something the new model did, so those trials count as its failures.
+
+A single trial without a score is not counted, so it does not make a case flaky.
 
 ### Cost is not in the rule
 

@@ -112,7 +112,7 @@ def test_prompt_regression_fails_gate(repo):
     assert data["watched_changes"] == ["prompts/system.txt"]
     assert data["suite"]["base"]["pass_rate"] == 1.0
     assert data["suite"]["head"]["pass_rate"] == pytest.approx(1 / 3)
-    assert data["gate"]["breaches"] == ["pass_rate"]
+    assert data["gate"]["breaches"] == ["pass_rate", "case_regressions"]
     assert {c["case_id"] for c in data["cases"] if c["status"] == "regressed"} == {"refund", "late"}
     assert data["suite"]["cost_delta_pct"] < 0  # shorter system prompt is cheaper
 
